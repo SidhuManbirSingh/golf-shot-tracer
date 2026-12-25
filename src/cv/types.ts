@@ -87,6 +87,7 @@ export interface TrajectoryCurve {
 
 export type TrackerState = 'IDLE' | 'ARMED' | 'TRACKING' | 'COMPLETE';
 export type DetectionMode = 'classical' | 'hybrid-ml';
+export type TracerStyle = 'both' | 'line' | 'boxes';
 
 export interface TrackerConfig {
   /** 0..100 sensitivity slider */
@@ -99,6 +100,34 @@ export interface TrackerConfig {
   mode: DetectionMode;
   /** Tracer color hex */
   tracerColor: string;
+  /** Visual overlay style */
+  tracerStyle: TracerStyle;
+}
+
+export interface TrackedFrameBox {
+  timeSec: number;
+  x: number;
+  y: number;
+  source: 'tee' | 'yolo' | 'tophat';
+}
+
+export interface ShotAnalysisResult {
+  impactTimeSec: number;
+  endTimeSec: number;
+  flightTimeSec: number;
+  estCarryMeters: number | null;
+  trackedCount: number;
+  /** Stabilized camera pan offsets per frame timestamp */
+  frameTimes: number[];
+  cumDxNorm: number[];
+  cumDyNorm: number[];
+  /** World-space curve points sampled per frame from impact..end */
+  curveWorldPoints: Array<{ timeSec: number; wx: number; wy: number }>;
+  /** Observed detection boxes in world space */
+  trackedWorldBoxes: Array<{ timeSec: number; wx: number; wy: number; source: 'tee' | 'yolo' | 'tophat' }>;
+  impactNorm: NormalizedPoint;
+  apexNorm: NormalizedPoint;
+  landingNorm: NormalizedPoint;
 }
 
 export interface DebugFrameSnapshot {

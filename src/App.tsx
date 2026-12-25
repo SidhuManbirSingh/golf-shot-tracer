@@ -1,102 +1,114 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Hud, type AnchorEditMode, type InputSourceKind } from './components/Hud.tsx';
 import { VideoControls } from './components/VideoControls.tsx';
-import { ShotTrackerPipeline } from './cv/trackerPipeline.ts';
-import type { HudMetrics, ManualAnchors, TrackerConfig } from './cv/types.ts';
+import { analyzeRecordedShot, validateClipDuration } from './cv/shotAnalyzer.ts';
+import { fitShotTrajectory } from './cv/trajectoryFitter.ts';
+import type {
+  ManualAnchors,
+  ShotAnalysisResult,
+  TrackerConfig,
+  TrajectoryCurve,
+} from './cv/types.ts';
 import { startRearCamera, type CameraSession } from './input/cameraSource.ts';
 import { loadVideoFile, type VideoFileSession } from './input/videoFileSource.ts';
 import { MlDetectorClient } from './ml/mlDetectorClient.ts';
-import { renderDebugOverlay } from './render/debugRenderer.ts';
 import {
   canvasToNorm,
   computeVideoDisplayRect,
   normToCanvas,
+  renderAnalyzedShot,
   renderShotTracer,
 } from './render/tracerRenderer.ts';
 
 const DEFAULT_CONFIG: TrackerConfig = {
-  sensitivity: 55,
-  minBallLuminance: 165,
-  processWidth: 480,
-  mode: 'classical',
+  sensitivity: 60,
+  minBallLuminance: 150,
+  processWidth: 420,
+  mode: 'hybrid-ml',
   tracerColor: '#f97316',
+  tracerStyle: 'both',
 };
+
+const MAX_RECORD_MS = 15000;
 
 export function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const procCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const pipelineRef = useRef<ShotTrackerPipeline>(new ShotTrackerPipeline());
   const mlClientRef = useRef<MlDetectorClient | null>(null);
   const cameraRef = useRef<CameraSession | null>(null);
   const videoFileRef = useRef<VideoFileSession | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartRef = useRef<number>(0);
 
   const [sourceKind, setSourceKind] = useState<InputSourceKind>('camera');
   const [config, setConfig] = useState<TrackerConfig>(DEFAULT_CONFIG);
   const configRef = useRef<TrackerConfig>(DEFAULT_CONFIG);
 
-  const [debugEnabled, setDebugEnabled] = useState(false);
-  const debugEnabledRef = useRef(false);
-
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [anchorEditMode, setAnchorEditMode] = useState<AnchorEditMode>(null);
-  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  // Video playback state
+  // Recording & analysis state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [analysisProgress, setAnalysisProgress] = useState<{
+    pct: number;
+    label: string;
+  } | null>(null);
+
+  const analysisRef = useRef<ShotAnalysisResult | null>(null);
+  const [analysisResult, setAnalysisResult] = useState<ShotAnalysisResult | null>(null);
+  const anchorsRef = useRef<ManualAnchors>({ impact: null, apex: null, landing: null });
+  const manualCurveRef = useRef<TrajectoryCurve | null>(null);
+
+  // Video replay state
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoTime, setVideoTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
 
-  const [metrics, setMetrics] = useState<HudMetrics>({
-    fps: 0,
-    cvMs: 0,
-    mlMs: 0,
-    trackerState: 'IDLE',
-    observationCount: 0,
-    inlierRatio: 0,
-    cameraShake: false,
-    mlStatus: 'idle',
-    mlBackend: 'none',
-  });
-
-  // Sync refs for zero-rerender 60fps loop
   useEffect(() => {
     configRef.current = config;
   }, [config]);
 
+  // Always preload trained golfball.onnx on startup
   useEffect(() => {
-    debugEnabledRef.current = debugEnabled;
-  }, [debugEnabled]);
-
-  // Initialize ML Worker client
-  useEffect(() => {
-    const client = new MlDetectorClient((mlStatus, mlBackend) => {
-      setMetrics((prev) => ({ ...prev, mlStatus, mlBackend }));
-    });
+    const client = new MlDetectorClient();
     mlClientRef.current = client;
+    client.loadFromUrl(new URL('./models/golfball.onnx', document.baseURI).href);
     return () => {
       client.dispose();
     };
   }, []);
 
-  // Auto-load default ./models/golfball.onnx when Hybrid ML mode is selected
-  useEffect(() => {
-    const client = mlClientRef.current;
-    if (config.mode === 'hybrid-ml' && client && client.getStatus() === 'idle') {
-      // Resolve against the page (not the worker's /assets/ path) so it works on any github.io subpath
-      client.loadFromUrl(new URL('./models/golfball.onnx', document.baseURI).href);
+  const clearRecordingTimers = () => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
     }
-  }, [config.mode]);
+  };
 
-  // Camera lifecycle
   const activateCamera = useCallback(async () => {
+    clearRecordingTimers();
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+    setIsRecording(false);
+    setRecordingSec(0);
+    setAnalysisProgress(null);
+    analysisRef.current = null;
+    setAnalysisResult(null);
+    anchorsRef.current = { impact: null, apex: null, landing: null };
+    manualCurveRef.current = null;
+
     videoFileRef.current?.dispose();
     videoFileRef.current = null;
     cameraRef.current?.stop();
     cameraRef.current = null;
-    setCameraError(null);
+    setNotice(null);
 
     const video = videoRef.current;
     if (!video) return;
@@ -105,12 +117,11 @@ export function App() {
       const session = await startRearCamera(video);
       cameraRef.current = session;
       setSourceKind('camera');
-      pipelineRef.current.arm();
     } catch (err) {
-      setCameraError(
+      setNotice(
         err instanceof Error
           ? err.message
-          : 'Unable to access rear camera. You can still upload a swing video.'
+          : 'Camera unavailable. You can upload a swing video (≤15s) to test.'
       );
     }
   }, []);
@@ -118,212 +129,212 @@ export function App() {
   useEffect(() => {
     void activateCamera();
     return () => {
+      clearRecordingTimers();
       cameraRef.current?.stop();
       videoFileRef.current?.dispose();
     };
   }, [activateCamera]);
 
-  const handleSelectSource = (kind: InputSourceKind) => {
-    if (kind === 'camera') {
-      void activateCamera();
-    }
-  };
-
-  const handleUploadVideo = async (file: File) => {
-    const video = videoRef.current;
-    if (!video) return;
-
-    cameraRef.current?.stop();
-    cameraRef.current = null;
-    videoFileRef.current?.dispose();
-    setCameraError(null);
+  const runShotAnalysis = useCallback(async (video: HTMLVideoElement) => {
+    setAnalysisProgress({ pct: 2, label: 'Preparing video...' });
+    setNotice(null);
+    analysisRef.current = null;
+    setAnalysisResult(null);
 
     try {
-      const session = await loadVideoFile(video, file);
-      videoFileRef.current = session;
-      setSourceKind('video');
-      setVideoDuration(video.duration || 0);
-      setVideoTime(0);
-      video.playbackRate = playbackRate;
+      const res = await analyzeRecordedShot(
+        video,
+        mlClientRef.current,
+        configRef.current,
+        anchorsRef.current,
+        (pct, label) => setAnalysisProgress({ pct, label })
+      );
+      analysisRef.current = res;
+      setAnalysisResult(res);
+      setAnalysisProgress(null);
+      video.playbackRate = 1;
+      setPlaybackRate(1);
       await video.play();
       setIsPlaying(true);
-      pipelineRef.current.arm();
     } catch (err) {
-      setCameraError(err instanceof Error ? err.message : 'Failed to load video.');
+      setAnalysisProgress(null);
+      setNotice(err instanceof Error ? err.message : 'Shot analysis failed.');
     }
+  }, []);
+
+  const loadAndAnalyzeFile = useCallback(
+    async (file: File) => {
+      const video = videoRef.current;
+      if (!video) return;
+
+      cameraRef.current?.stop();
+      cameraRef.current = null;
+      videoFileRef.current?.dispose();
+      setNotice(null);
+      anchorsRef.current = { impact: null, apex: null, landing: null };
+      manualCurveRef.current = null;
+
+      try {
+        const session = await loadVideoFile(video, file);
+        const durErr = validateClipDuration(video.duration);
+        if (durErr) {
+          session.dispose();
+          setNotice(durErr);
+          void activateCamera();
+          return;
+        }
+        videoFileRef.current = session;
+        setSourceKind('video');
+        setVideoDuration(video.duration || 0);
+        setVideoTime(0);
+        await runShotAnalysis(video);
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : 'Could not open video file.');
+      }
+    },
+    [activateCamera, runShotAnalysis]
+  );
+
+  // Camera Record Shot -> Auto-discard >15s -> Trace & Replay
+  const handleToggleRecord = () => {
+    if (isRecording) {
+      clearRecordingTimers();
+      setIsRecording(false);
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        recorderRef.current.stop();
+      }
+      return;
+    }
+
+    const stream = cameraRef.current?.stream;
+    if (!stream) {
+      setNotice('Rear camera is not active.');
+      return;
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      setNotice('Video recording is not supported in this browser. Use Upload Video instead.');
+      return;
+    }
+
+    const mimeCandidates = [
+      'video/mp4;codecs=avc1',
+      'video/mp4',
+      'video/webm;codecs=vp9',
+      'video/webm',
+    ];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+
+    recordChunksRef.current = [];
+    let discarded = false;
+    const recorder = mimeType
+      ? new MediaRecorder(stream, { mimeType })
+      : new MediaRecorder(stream);
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) recordChunksRef.current.push(e.data);
+    };
+
+    recorder.onstop = () => {
+      clearRecordingTimers();
+      setIsRecording(false);
+      if (discarded) {
+        recordChunksRef.current = [];
+        return;
+      }
+      const blob = new Blob(recordChunksRef.current, {
+        type: mimeType || 'video/mp4',
+      });
+      recordChunksRef.current = [];
+      if (blob.size < 1024) return;
+      const ext = mimeType.includes('webm') ? 'webm' : 'mp4';
+      const file = new File([blob], `shot.${ext}`, { type: blob.type });
+      void loadAndAnalyzeFile(file);
+    };
+
+    recorderRef.current = recorder;
+    recordStartRef.current = performance.now();
+    setRecordingSec(0);
+    setIsRecording(true);
+    setNotice(null);
+    recorder.start(250);
+
+    recordTimerRef.current = window.setInterval(() => {
+      const elapsedMs = performance.now() - recordStartRef.current;
+      setRecordingSec(elapsedMs / 1000);
+      if (elapsedMs >= MAX_RECORD_MS) {
+        discarded = true;
+        clearRecordingTimers();
+        setIsRecording(false);
+        setRecordingSec(0);
+        if (recorder.state !== 'inactive') recorder.stop();
+        setNotice('Recording exceeded 15 seconds and was discarded. Record just the swing & shot.');
+      }
+    }, 100);
   };
 
-  const handleUploadOnnx = async (file: File) => {
-    if (!mlClientRef.current) return;
-    await mlClientRef.current.loadFromFile(file);
-    setConfig((prev) => ({ ...prev, mode: 'hybrid-ml' }));
-  };
-
-  // Main 60fps CV + Render loop (runs outside React state)
+  // Overlay render loop synced to video playback
   useEffect(() => {
     let rafId = 0;
-    let rvfcId = 0;
     let disposed = false;
+    let lastTimeSync = 0;
 
-    let frameCounter = 0;
-    let lastFpsStamp = performance.now();
-    let smoothedFps = 0;
-    let lastHudUpdate = 0;
-    let lastCvMs = 0;
-    let lastDebugSnap: ReturnType<ShotTrackerPipeline['processFrame']>['debug'] | null = null;
-
-    const processAndRender = (nowMs: number) => {
+    const draw = (nowMs: number) => {
       if (disposed) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (!video || !canvas) return;
-
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const targetW = Math.round(canvas.clientWidth * dpr);
-      const targetH = Math.round(canvas.clientHeight * dpr);
-      if (targetW > 0 && targetH > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      if (vw > 0 && vh > 0) {
-        const rect = computeVideoDisplayRect(canvas.width, canvas.height, vw, vh);
-
-        // Process frame when video has new visual data
-        if (video.readyState >= 2) {
-          if (!procCanvasRef.current) {
-            procCanvasRef.current = document.createElement('canvas');
-          }
-          const procCanvas = procCanvasRef.current;
-          const procW = configRef.current.processWidth;
-          const procH = Math.max(120, Math.round((vh / vw) * procW));
-          if (procCanvas.width !== procW || procCanvas.height !== procH) {
-            procCanvas.width = procW;
-            procCanvas.height = procH;
-          }
-
-          const pCtx = procCanvas.getContext('2d', { willReadFrequently: true });
-          if (pCtx) {
-            const tCvStart = performance.now();
-            pCtx.drawImage(video, 0, 0, procW, procH);
-            const imgData = pCtx.getImageData(0, 0, procW, procH);
-
-            const mlClient = mlClientRef.current;
-            const mlDets =
-              configRef.current.mode === 'hybrid-ml' && mlClient?.getStatus() === 'ready'
-                ? mlClient.getLatestDetections()
-                : [];
-
-            const stepOut = pipelineRef.current.processFrame(
-              imgData.data,
-              procW,
-              procH,
-              nowMs / 1000,
-              configRef.current,
-              mlDets
-            );
-            lastCvMs = performance.now() - tCvStart;
-            lastDebugSnap = stepOut.debug;
-
-            if (
-              configRef.current.mode === 'hybrid-ml' &&
-              mlClient?.getStatus() === 'ready' &&
-              stepOut.recommendedRoi
-            ) {
-              mlClient.submitFrame(imgData.data, procW, procH, stepOut.recommendedRoi);
+      if (video && canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const targetW = Math.round(canvas.clientWidth * dpr);
+        const targetH = Math.round(canvas.clientHeight * dpr);
+        if (targetW > 0 && targetH > 0 && (canvas.width !== targetW || canvas.height !== targetH)) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          if (vw > 0 && vh > 0) {
+            const rect = computeVideoDisplayRect(canvas.width, canvas.height, vw, vh);
+            if (analysisRef.current) {
+              renderAnalyzedShot(
+                ctx,
+                rect,
+                analysisRef.current,
+                video.currentTime,
+                configRef.current.tracerColor,
+                configRef.current.tracerStyle
+              );
+            }
+            if (manualCurveRef.current || anchorsRef.current.impact || anchorsRef.current.landing) {
+              renderShotTracer(
+                ctx,
+                rect,
+                manualCurveRef.current,
+                anchorsRef.current,
+                configRef.current.tracerColor,
+                1
+              );
             }
           }
         }
-
-        // Render shot tracer + anchors
-        const curve = pipelineRef.current.getCurve();
-        const anchors = pipelineRef.current.getAnchors();
-        renderShotTracer(ctx, rect, curve, anchors, configRef.current.tracerColor, 1);
-
-        if (debugEnabledRef.current) {
-          renderDebugOverlay(ctx, rect, lastDebugSnap);
+        if (!video.paused && nowMs - lastTimeSync > 90) {
+          lastTimeSync = nowMs;
+          setVideoTime(video.currentTime);
         }
       }
-
-      // FPS & throttled HUD updates (~6 Hz)
-      frameCounter++;
-      const elapsed = nowMs - lastFpsStamp;
-      if (elapsed >= 400) {
-        smoothedFps = (frameCounter * 1000) / elapsed;
-        frameCounter = 0;
-        lastFpsStamp = nowMs;
-      }
-
-      if (nowMs - lastHudUpdate >= 160) {
-        lastHudUpdate = nowMs;
-        const curve = pipelineRef.current.getCurve();
-        const mlClient = mlClientRef.current;
-        setMetrics((prev) => ({
-          ...prev,
-          fps: smoothedFps,
-          cvMs: lastCvMs,
-          mlMs: mlClient?.getLastInferMs() ?? 0,
-          trackerState: pipelineRef.current.getState(),
-          observationCount: lastDebugSnap?.observationCount ?? 0,
-          inlierRatio: curve?.inlierRatio ?? 0,
-          cameraShake: lastDebugSnap?.cameraShake ?? false,
-        }));
-        if (videoRef.current && !videoRef.current.paused) {
-          setVideoTime(videoRef.current.currentTime);
-        }
-      }
+      rafId = requestAnimationFrame(draw);
     };
 
-    const scheduleNext = () => {
-      if (disposed) return;
-      const video = videoRef.current as (HTMLVideoElement & {
-        requestVideoFrameCallback?: (cb: (now: number) => void) => number;
-      }) | null;
-
-      if (video && typeof video.requestVideoFrameCallback === 'function') {
-        rvfcId = video.requestVideoFrameCallback(() => {
-          processAndRender(performance.now());
-          scheduleNext();
-        });
-      } else {
-        rafId = requestAnimationFrame((now) => {
-          processAndRender(now);
-          scheduleNext();
-        });
-      }
-    };
-
-    // Also keep a background rAF for paused video anchor edits
-    const fallbackTick = () => {
-      if (disposed) return;
-      if (videoRef.current?.paused) {
-        processAndRender(performance.now());
-      }
-      rafId = requestAnimationFrame(fallbackTick);
-    };
-
-    scheduleNext();
-    rafId = requestAnimationFrame(fallbackTick);
-
+    rafId = requestAnimationFrame(draw);
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
-      const video = videoRef.current as (HTMLVideoElement & {
-        cancelVideoFrameCallback?: (id: number) => void;
-      }) | null;
-      if (video && typeof video.cancelVideoFrameCallback === 'function' && rvfcId) {
-        video.cancelVideoFrameCallback(rvfcId);
-      }
     };
   }, []);
 
-  // Pointer tap / drag for manual anchors
+  // Pointer tap / drag for manual Tee / Landing anchors
   const draggingAnchorRef = useRef<keyof ManualAnchors | null>(null);
 
   const getNormFromPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -343,21 +354,24 @@ export function App() {
     return { norm: canvasToNorm(cx, cy, rect), cx, cy, rect };
   };
 
+  const refreshManualCurve = () => {
+    manualCurveRef.current = fitShotTrajectory([], anchorsRef.current);
+  };
+
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const hit = getNormFromPointer(e);
     if (!hit || !hit.norm) return;
 
     if (anchorEditMode) {
-      pipelineRef.current.setAnchor(anchorEditMode, hit.norm);
+      anchorsRef.current[anchorEditMode] = hit.norm;
+      refreshManualCurve();
       draggingAnchorRef.current = anchorEditMode;
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
 
-    // Check if user grabbed an existing anchor handle
-    const anchors = pipelineRef.current.getAnchors();
     for (const key of ['impact', 'apex', 'landing'] as const) {
-      const pt = anchors[key];
+      const pt = anchorsRef.current[key];
       if (!pt) continue;
       const px = normToCanvas(pt, hit.rect);
       if (Math.hypot(px.x - hit.cx, px.y - hit.cy) <= 28) {
@@ -372,7 +386,8 @@ export function App() {
     if (!draggingAnchorRef.current) return;
     const hit = getNormFromPointer(e);
     if (!hit || !hit.norm) return;
-    pipelineRef.current.setAnchor(draggingAnchorRef.current, hit.norm);
+    anchorsRef.current[draggingAnchorRef.current] = hit.norm;
+    refreshManualCurve();
   };
 
   const handleCanvasPointerUp = () => {
@@ -382,7 +397,7 @@ export function App() {
     draggingAnchorRef.current = null;
   };
 
-  // Video transport actions
+  // Video transport
   const handleTogglePlay = async () => {
     const v = videoRef.current;
     if (!v) return;
@@ -400,7 +415,7 @@ export function App() {
     if (!v) return;
     v.pause();
     setIsPlaying(false);
-    const next = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta / 60));
+    const next = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta / 30));
     v.currentTime = next;
     setVideoTime(next);
   };
@@ -421,15 +436,6 @@ export function App() {
     }
   };
 
-  const handleArmOrReset = () => {
-    const state = pipelineRef.current.getState();
-    if (state === 'IDLE' || state === 'COMPLETE') {
-      pipelineRef.current.arm();
-    } else {
-      pipelineRef.current.reset();
-    }
-  };
-
   return (
     <main className="stage">
       <video ref={videoRef} className="video-layer" playsInline muted autoPlay />
@@ -441,7 +447,7 @@ export function App() {
         onPointerUp={handleCanvasPointerUp}
       />
 
-      {sourceKind === 'video' && (
+      {sourceKind === 'video' && !analysisProgress && (
         <VideoControls
           isPlaying={isPlaying}
           currentTime={videoTime}
@@ -456,21 +462,30 @@ export function App() {
 
       <Hud
         sourceKind={sourceKind}
-        onSelectSource={handleSelectSource}
-        onUploadVideo={(f) => void handleUploadVideo(f)}
-        onUploadOnnx={(f) => void handleUploadOnnx(f)}
+        onSelectCamera={() => void activateCamera()}
+        onUploadVideo={(f) => void loadAndAnalyzeFile(f)}
         config={config}
         onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
-        metrics={metrics}
-        debugEnabled={debugEnabled}
-        onToggleDebug={() => setDebugEnabled((d) => !d)}
+        isRecording={isRecording}
+        recordingSec={recordingSec}
+        onToggleRecord={handleToggleRecord}
+        analysisProgress={analysisProgress}
+        analysisResult={analysisResult}
+        onReanalyze={() => {
+          if (videoRef.current) void runShotAnalysis(videoRef.current);
+        }}
         settingsOpen={settingsOpen}
-        onToggleSettings={() => setSettingsOpen((s) => !s)}
+        onToggleSettings={(open) =>
+          setSettingsOpen((prev) => (typeof open === 'boolean' ? open : !prev))
+        }
         anchorEditMode={anchorEditMode}
         onSetAnchorEditMode={setAnchorEditMode}
-        onClearAnchors={() => pipelineRef.current.clearAnchors()}
-        onArmOrReset={handleArmOrReset}
-        cameraError={cameraError}
+        onClearAnchors={() => {
+          anchorsRef.current = { impact: null, apex: null, landing: null };
+          manualCurveRef.current = null;
+        }}
+        notice={notice}
+        onDismissNotice={() => setNotice(null)}
       />
     </main>
   );

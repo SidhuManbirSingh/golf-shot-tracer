@@ -7,9 +7,9 @@ export class MlDetectorClient {
   private status: MlStatus = 'idle';
   private backend = 'none';
   private lastError = '';
-  private inFlight = false;
-  private latestDetections: MlDetection[] = [];
-  private lastInferMs = 0;
+  private nextRequestId = 1;
+  private pending = new Map<number, (dets: MlDetection[]) => void>();
+  private readyWaiters: Array<(ok: boolean) => void> = [];
   private onStatusChange?: (status: MlStatus, backend: string, error?: string) => void;
 
   constructor(onStatusChange?: (status: MlStatus, backend: string, error?: string) => void) {
@@ -28,14 +28,6 @@ export class MlDetectorClient {
     return this.lastError;
   }
 
-  public getLatestDetections(): MlDetection[] {
-    return this.latestDetections;
-  }
-
-  public getLastInferMs(): number {
-    return this.lastInferMs;
-  }
-
   private ensureWorker(): Worker {
     if (!this.worker) {
       this.worker = new Worker(new URL('./onnxWorker.ts', import.meta.url), {
@@ -47,15 +39,28 @@ export class MlDetectorClient {
           this.status = 'ready';
           this.backend = msg.backend || 'wasm';
           this.onStatusChange?.(this.status, this.backend);
+          for (const w of this.readyWaiters.splice(0)) w(true);
         } else if (msg.type === 'DETECTIONS') {
-          this.inFlight = false;
-          this.latestDetections = msg.detections || [];
-          this.lastInferMs = msg.inferMs || 0;
+          if (typeof msg.requestId === 'number') {
+            const resolve = this.pending.get(msg.requestId);
+            if (resolve) {
+              this.pending.delete(msg.requestId);
+              resolve(msg.detections || []);
+            }
+          }
         } else if (msg.type === 'ERROR') {
-          this.inFlight = false;
+          if (typeof msg.requestId === 'number') {
+            const resolve = this.pending.get(msg.requestId);
+            if (resolve) {
+              this.pending.delete(msg.requestId);
+              resolve([]);
+            }
+            return;
+          }
           this.status = 'error';
           this.lastError = msg.error || 'Unknown ONNX error';
           this.onStatusChange?.(this.status, this.backend, this.lastError);
+          for (const w of this.readyWaiters.splice(0)) w(false);
         }
       };
     }
@@ -69,42 +74,55 @@ export class MlDetectorClient {
     w.postMessage({ type: 'INIT', modelUrl });
   }
 
-  public async loadFromFile(file: File): Promise<void> {
-    const w = this.ensureWorker();
-    this.status = 'loading';
-    this.onStatusChange?.('loading', this.backend);
-    const buf = await file.arrayBuffer();
-    w.postMessage({ type: 'INIT', modelBuffer: buf }, [buf]);
+  public waitUntilReady(timeoutMs = 15000): Promise<boolean> {
+    if (this.status === 'ready') return Promise.resolve(true);
+    if (this.status === 'error') return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      this.readyWaiters.push((ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      });
+    });
   }
 
-  public submitFrame(
+  /**
+   * Awaits exact cropped-ROI inference for offline frame-by-frame shot analysis.
+   */
+  public detectRoi(
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
     roi: BBox,
-    confThreshold = 0.25
-  ): void {
-    if (this.status !== 'ready' || this.inFlight || !this.worker) return;
-    this.inFlight = true;
+    confThreshold = 0.08
+  ): Promise<MlDetection[]> {
+    if (this.status !== 'ready' || !this.worker) {
+      return Promise.resolve([]);
+    }
+    const requestId = this.nextRequestId++;
     const copy = new Uint8ClampedArray(rgba);
-    this.worker.postMessage(
-      {
-        type: 'INFER',
-        rgba: copy,
-        width,
-        height,
-        roi,
-        confThreshold,
-      },
-      [copy.buffer]
-    );
+    return new Promise((resolve) => {
+      this.pending.set(requestId, resolve);
+      this.worker!.postMessage(
+        {
+          type: 'INFER',
+          requestId,
+          rgba: copy,
+          width,
+          height,
+          roi,
+          confThreshold,
+        },
+        [copy.buffer]
+      );
+    });
   }
 
   public dispose(): void {
+    for (const resolve of this.pending.values()) resolve([]);
+    this.pending.clear();
     this.worker?.terminate();
     this.worker = null;
     this.status = 'idle';
-    this.inFlight = false;
-    this.latestDetections = [];
   }
 }

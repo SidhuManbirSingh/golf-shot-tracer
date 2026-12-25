@@ -1,7 +1,6 @@
 import * as ort from 'onnxruntime-web';
 import type { BBox, MlDetection } from '../cv/types.ts';
 
-// Point ONNX Runtime to the copied local WASM files in public/ort/
 const ortBase = new URL('../ort/', self.location.href).href;
 ort.env.wasm.wasmPaths = ortBase;
 ort.env.wasm.simd = true;
@@ -23,6 +22,7 @@ interface InitMsg {
 
 interface InferMsg {
   type: 'INFER';
+  requestId?: number;
   rgba: Uint8ClampedArray;
   width: number;
   height: number;
@@ -53,15 +53,12 @@ function nms(boxes: MlDetection[], iouThresh = 0.45): MlDetection[] {
   return kept;
 }
 
-/**
- * Letterbox-resizes the ROI from RGBA buffer into a [1, 3, 640, 640] RGB Float32Array.
- */
 function preprocessRoi(
   rgba: Uint8ClampedArray,
   imgW: number,
   imgH: number,
   roi: BBox
-): { tensorData: Float32Array; scale: number; padX: number; padY: number; roiPxX: number; roiPxY: number; roiPxW: number; roiPxH: number } {
+) {
   const roiPxX = Math.max(0, Math.floor(roi.x * imgW));
   const roiPxY = Math.max(0, Math.floor(roi.y * imgH));
   const roiPxW = Math.max(16, Math.min(imgW - roiPxX, Math.ceil(roi.w * imgW)));
@@ -132,7 +129,6 @@ function decodeYoloOutput(
   const dims = output.dims;
   const raw: MlDetection[] = [];
 
-  // Format A: YOLO26 NMS-free [1, N, 6] => [x1, y1, x2, y2, score, classId]
   if (dims.length === 3 && dims[2] === 6) {
     const n = dims[1];
     for (let i = 0; i < n; i++) {
@@ -160,7 +156,6 @@ function decodeYoloOutput(
     return raw.sort((a, b) => b.confidence - a.confidence);
   }
 
-  // Format B: YOLOv8 / YOLOv11 [1, 4+C, N]
   if (dims.length === 3 && dims[1] < dims[2]) {
     const channels = dims[1];
     const numBoxes = dims[2];
@@ -249,7 +244,7 @@ self.onmessage = async (event: MessageEvent<WorkerInMsg>) => {
 
   if (msg.type === 'INFER') {
     if (!session) {
-      self.postMessage({ type: 'DETECTIONS', detections: [], inferMs: 0 });
+      self.postMessage({ type: 'DETECTIONS', requestId: msg.requestId, detections: [], inferMs: 0 });
       return;
     }
 
@@ -264,14 +259,20 @@ self.onmessage = async (event: MessageEvent<WorkerInMsg>) => {
         prep,
         msg.width,
         msg.height,
-        msg.confThreshold ?? 0.25
+        msg.confThreshold ?? 0.20
       );
       const inferMs = performance.now() - t0;
 
-      self.postMessage({ type: 'DETECTIONS', detections, inferMs });
+      self.postMessage({
+        type: 'DETECTIONS',
+        requestId: msg.requestId,
+        detections,
+        inferMs,
+      });
     } catch (err) {
       self.postMessage({
         type: 'ERROR',
+        requestId: msg.requestId,
         error: err instanceof Error ? err.message : 'ONNX inference failed',
       });
     }

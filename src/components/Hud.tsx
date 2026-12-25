@@ -1,25 +1,27 @@
-import type { DetectionMode, HudMetrics, ManualAnchors, TrackerConfig } from '../cv/types.ts';
+import type { ManualAnchors, ShotAnalysisResult, TrackerConfig, TracerStyle } from '../cv/types.ts';
 
 export type AnchorEditMode = keyof ManualAnchors | null;
 export type InputSourceKind = 'camera' | 'video';
 
 interface HudProps {
   sourceKind: InputSourceKind;
-  onSelectSource: (kind: InputSourceKind) => void;
+  onSelectCamera: () => void;
   onUploadVideo: (file: File) => void;
-  onUploadOnnx: (file: File) => void;
   config: TrackerConfig;
   onUpdateConfig: (patch: Partial<TrackerConfig>) => void;
-  metrics: HudMetrics;
-  debugEnabled: boolean;
-  onToggleDebug: () => void;
+  isRecording: boolean;
+  recordingSec: number;
+  onToggleRecord: () => void;
+  analysisProgress: { pct: number; label: string } | null;
+  analysisResult: ShotAnalysisResult | null;
+  onReanalyze: () => void;
   settingsOpen: boolean;
-  onToggleSettings: () => void;
+  onToggleSettings: (open?: boolean) => void;
   anchorEditMode: AnchorEditMode;
   onSetAnchorEditMode: (mode: AnchorEditMode) => void;
   onClearAnchors: () => void;
-  onArmOrReset: () => void;
-  cameraError: string | null;
+  notice: string | null;
+  onDismissNotice: () => void;
 }
 
 const TRACER_COLORS = [
@@ -30,31 +32,32 @@ const TRACER_COLORS = [
   { label: 'Crimson', value: '#fb7185' },
 ];
 
+const STYLES: Array<{ label: string; value: TracerStyle }> = [
+  { label: 'Line + Boxes', value: 'both' },
+  { label: 'Tracer Line', value: 'line' },
+  { label: 'Tracking Boxes', value: 'boxes' },
+];
+
 export function Hud({
   sourceKind,
-  onSelectSource,
+  onSelectCamera,
   onUploadVideo,
-  onUploadOnnx,
   config,
   onUpdateConfig,
-  metrics,
-  debugEnabled,
-  onToggleDebug,
+  isRecording,
+  recordingSec,
+  onToggleRecord,
+  analysisProgress,
+  analysisResult,
+  onReanalyze,
   settingsOpen,
   onToggleSettings,
   anchorEditMode,
   onSetAnchorEditMode,
   onClearAnchors,
-  onArmOrReset,
-  cameraError,
+  notice,
+  onDismissNotice,
 }: HudProps) {
-  const isTracking = metrics.trackerState === 'TRACKING';
-  const isArmed = metrics.trackerState === 'ARMED';
-
-  const handleModeChange = (mode: DetectionMode) => {
-    onUpdateConfig({ mode });
-  };
-
   return (
     <div className="hud-layer">
       {/* Top Bar */}
@@ -63,9 +66,9 @@ export function Hud({
           <button
             type="button"
             className={`pill-btn ${sourceKind === 'camera' ? 'active' : ''}`}
-            onClick={() => onSelectSource('camera')}
+            onClick={onSelectCamera}
           >
-            Camera
+            {sourceKind === 'video' ? 'New Shot (Camera)' : 'Camera'}
           </button>
           <label className={`pill-btn ${sourceKind === 'video' ? 'active' : ''}`}>
             Upload Video
@@ -83,184 +86,203 @@ export function Hud({
         </div>
 
         <div className="hud-stats">
-          <span className="badge fps">{metrics.fps.toFixed(0)} FPS</span>
-          <span className="badge ms">{metrics.cvMs.toFixed(1)}ms</span>
-          <span className={`badge state state-${metrics.trackerState.toLowerCase()}`}>
-            {metrics.trackerState}
-          </span>
-          <button
-            type="button"
-            className={`pill-btn ${debugEnabled ? 'active-warn' : ''}`}
-            onClick={onToggleDebug}
-          >
-            Debug
-          </button>
-        </div>
-      </header>
-
-      {/* Error / Hint Banner */}
-      {cameraError && (
-        <div className="banner-error">
-          <strong>Camera Notice:</strong> {cameraError}
-        </div>
-      )}
-
-      {anchorEditMode && (
-        <div className="banner-hint">
-          Tap on the video to place <strong>{anchorEditMode.toUpperCase()}</strong> anchor
-          <button
-            type="button"
-            className="mini-clear"
-            onClick={() => onSetAnchorEditMode(null)}
-          >
-            Done
-          </button>
-        </div>
-      )}
-
-      {/* Expandable Settings Sheet */}
-      {settingsOpen && (
-        <section className="settings-sheet">
-          <div className="setting-row">
-            <label>
-              Detection Engine
-              <div className="pill-group compact">
-                <button
-                  type="button"
-                  className={`pill-btn ${config.mode === 'classical' ? 'active' : ''}`}
-                  onClick={() => handleModeChange('classical')}
-                >
-                  Classical CV
-                </button>
-                <button
-                  type="button"
-                  className={`pill-btn ${config.mode === 'hybrid-ml' ? 'active' : ''}`}
-                  onClick={() => handleModeChange('hybrid-ml')}
-                >
-                  Hybrid ML
-                </button>
-              </div>
-            </label>
-          </div>
-
-          <div className="setting-row">
-            <label>
-              <span>Sensitivity: {config.sensitivity}</span>
-              <input
-                type="range"
-                min={10}
-                max={95}
-                value={config.sensitivity}
-                onChange={(e) => onUpdateConfig({ sensitivity: Number(e.target.value) })}
-              />
-            </label>
-          </div>
-
-          <div className="setting-row">
-            <label>
-              <span>Min Ball Brightness: {config.minBallLuminance}</span>
-              <input
-                type="range"
-                min={90}
-                max={240}
-                value={config.minBallLuminance}
-                onChange={(e) => onUpdateConfig({ minBallLuminance: Number(e.target.value) })}
-              />
-            </label>
-          </div>
-
-          <div className="setting-row">
-            <span>Tracer Color</span>
-            <div className="swatch-row">
-              {TRACER_COLORS.map((c) => (
-                <button
-                  key={c.value}
-                  type="button"
-                  aria-label={c.label}
-                  className={`swatch ${config.tracerColor === c.value ? 'selected' : ''}`}
-                  style={{ backgroundColor: c.value }}
-                  onClick={() => onUpdateConfig({ tracerColor: c.value })}
-                />
-              ))}
-            </div>
-          </div>
-
-          <div className="setting-row ml-row">
-            <div className="ml-info">
-              <span>ONNX Model:</span>
-              <strong>
-                {metrics.mlStatus === 'ready'
-                  ? `Ready (${metrics.mlBackend.toUpperCase()}, ${metrics.mlMs.toFixed(0)}ms)`
-                  : metrics.mlStatus === 'loading'
-                    ? 'Loading...'
-                    : metrics.mlStatus === 'error'
-                      ? 'Error loading'
-                      : 'Not loaded'}
-              </strong>
-            </div>
-            <label className="pill-btn">
-              Load .onnx
-              <input
-                type="file"
-                accept=".onnx"
-                hidden
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) onUploadOnnx(f);
-                  e.currentTarget.value = '';
-                }}
-              />
-            </label>
-          </div>
-        </section>
-      )}
-
-      {/* Bottom Action Bar */}
-      <footer className="hud-bottom">
-        <div className="anchor-pills">
-          <button
-            type="button"
-            className={`pill-btn ${anchorEditMode === 'impact' ? 'active-sky' : ''}`}
-            onClick={() =>
-              onSetAnchorEditMode(anchorEditMode === 'impact' ? null : 'impact')
-            }
-          >
-            Tap Impact
-          </button>
-          <button
-            type="button"
-            className={`pill-btn ${anchorEditMode === 'landing' ? 'active-orange' : ''}`}
-            onClick={() =>
-              onSetAnchorEditMode(anchorEditMode === 'landing' ? null : 'landing')
-            }
-          >
-            Tap Landing
-          </button>
-          <button type="button" className="pill-btn" onClick={onClearAnchors}>
-            Clear
-          </button>
-        </div>
-
-        <div className="primary-actions">
-          <button
-            type="button"
-            className={`arm-btn ${isArmed ? 'armed' : ''} ${isTracking ? 'tracking' : ''}`}
-            onClick={onArmOrReset}
-          >
-            {metrics.trackerState === 'IDLE'
-              ? 'ARM SHOT'
-              : metrics.trackerState === 'ARMED'
-                ? 'LISTENING...'
-                : 'RESET'}
-          </button>
+          {analysisResult && (
+            <span className="badge flight">
+              {analysisResult.flightTimeSec.toFixed(2)}s
+              {analysisResult.estCarryMeters ? ` · ~${analysisResult.estCarryMeters}m` : ''}
+            </span>
+          )}
           <button
             type="button"
             className={`pill-btn ${settingsOpen ? 'active' : ''}`}
-            onClick={onToggleSettings}
+            onClick={() => onToggleSettings(!settingsOpen)}
           >
             Settings
           </button>
         </div>
+      </header>
+
+      {/* Notice / Progress / Anchor Hint */}
+      <div className="hud-center">
+        {notice && (
+          <div className="banner-error">
+            <span>{notice}</span>
+            <button type="button" className="mini-clear" onClick={onDismissNotice}>
+              OK
+            </button>
+          </div>
+        )}
+
+        {analysisProgress && (
+          <div className="progress-card">
+            <div className="progress-head">
+              <span>{analysisProgress.label}</span>
+              <strong>{analysisProgress.pct}%</strong>
+            </div>
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.max(4, analysisProgress.pct)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {anchorEditMode && (
+          <div className="banner-hint">
+            Tap on the video to set <strong>{anchorEditMode === 'impact' ? 'TEE' : anchorEditMode.toUpperCase()}</strong>
+            <button
+              type="button"
+              className="mini-clear"
+              onClick={() => onSetAnchorEditMode(null)}
+            >
+              Done
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Settings Modal with click-outside backdrop & explicit Close */}
+      {settingsOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => onToggleSettings(false)}
+          role="presentation"
+        >
+          <section
+            className="settings-sheet"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="settings-header">
+              <strong>Tracer Settings</strong>
+              <button
+                type="button"
+                className="close-btn"
+                aria-label="Close settings"
+                onClick={() => onToggleSettings(false)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <span>Display Style</span>
+              <div className="pill-group compact">
+                {STYLES.map((s) => (
+                  <button
+                    key={s.value}
+                    type="button"
+                    className={`pill-btn ${config.tracerStyle === s.value ? 'active' : ''}`}
+                    onClick={() => onUpdateConfig({ tracerStyle: s.value })}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <label>
+                <span>Sensitivity: {config.sensitivity}</span>
+                <input
+                  type="range"
+                  min={15}
+                  max={95}
+                  value={config.sensitivity}
+                  onChange={(e) => onUpdateConfig({ sensitivity: Number(e.target.value) })}
+                />
+              </label>
+            </div>
+
+            <div className="setting-row">
+              <label>
+                <span>Ball Brightness: {config.minBallLuminance}</span>
+                <input
+                  type="range"
+                  min={90}
+                  max={235}
+                  value={config.minBallLuminance}
+                  onChange={(e) => onUpdateConfig({ minBallLuminance: Number(e.target.value) })}
+                />
+              </label>
+            </div>
+
+            <div className="setting-row">
+              <span>Tracer Color</span>
+              <div className="swatch-row">
+                {TRACER_COLORS.map((c) => (
+                  <button
+                    key={c.value}
+                    type="button"
+                    aria-label={c.label}
+                    className={`swatch ${config.tracerColor === c.value ? 'selected' : ''}`}
+                    style={{ backgroundColor: c.value }}
+                    onClick={() => onUpdateConfig({ tracerColor: c.value })}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="done-btn"
+              onClick={() => onToggleSettings(false)}
+            >
+              Done
+            </button>
+          </section>
+        </div>
+      )}
+
+      {/* Bottom Action Bar */}
+      <footer className="hud-bottom">
+        {sourceKind === 'camera' ? (
+          <div className="record-bar">
+            {isRecording && (
+              <span className="rec-timer">● {recordingSec.toFixed(1)}s / 15s</span>
+            )}
+            <button
+              type="button"
+              className={`record-btn ${isRecording ? 'recording' : ''}`}
+              onClick={onToggleRecord}
+              disabled={analysisProgress !== null}
+            >
+              {isRecording ? '■ Stop & Trace' : '● Record Shot'}
+            </button>
+          </div>
+        ) : (
+          <div className="anchor-pills">
+            <button
+              type="button"
+              className={`pill-btn ${anchorEditMode === 'impact' ? 'active-sky' : ''}`}
+              onClick={() =>
+                onSetAnchorEditMode(anchorEditMode === 'impact' ? null : 'impact')
+              }
+            >
+              Tap Tee
+            </button>
+            <button
+              type="button"
+              className={`pill-btn ${anchorEditMode === 'landing' ? 'active-orange' : ''}`}
+              onClick={() =>
+                onSetAnchorEditMode(anchorEditMode === 'landing' ? null : 'landing')
+              }
+            >
+              Tap Landing
+            </button>
+            <button type="button" className="pill-btn" onClick={onClearAnchors}>
+              Clear
+            </button>
+            <button
+              type="button"
+              className="pill-btn active-sky"
+              onClick={onReanalyze}
+              disabled={analysisProgress !== null}
+            >
+              Re-Trace
+            </button>
+          </div>
+        )}
       </footer>
     </div>
   );

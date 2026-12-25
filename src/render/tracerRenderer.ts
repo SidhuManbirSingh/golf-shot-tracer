@@ -1,4 +1,10 @@
-import type { ManualAnchors, NormalizedPoint, TrajectoryCurve } from '../cv/types.ts';
+import type {
+  ManualAnchors,
+  NormalizedPoint,
+  ShotAnalysisResult,
+  TracerStyle,
+  TrajectoryCurve,
+} from '../cv/types.ts';
 
 export interface VideoDisplayRect {
   x: number;
@@ -7,9 +13,6 @@ export interface VideoDisplayRect {
   h: number;
 }
 
-/**
- * Computes the rendered rectangle of an `object-fit: contain` video inside a canvas.
- */
 export function computeVideoDisplayRect(
   canvasW: number,
   canvasH: number,
@@ -51,9 +54,116 @@ export function canvasToNorm(
   return { x: nx, y: ny };
 }
 
+function interpolatePanOffset(
+  analysis: ShotAnalysisResult,
+  currentTimeSec: number
+): { dx: number; dy: number } {
+  const times = analysis.frameTimes;
+  if (times.length === 0) return { dx: 0, dy: 0 };
+  if (currentTimeSec <= times[0]) {
+    return { dx: analysis.cumDxNorm[0], dy: analysis.cumDyNorm[0] };
+  }
+  const last = times.length - 1;
+  if (currentTimeSec >= times[last]) {
+    return { dx: analysis.cumDxNorm[last], dy: analysis.cumDyNorm[last] };
+  }
+  let lo = 0;
+  let hi = last;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] <= currentTimeSec) lo = mid;
+    else hi = mid;
+  }
+  const span = Math.max(1e-5, times[hi] - times[lo]);
+  const u = (currentTimeSec - times[lo]) / span;
+  return {
+    dx: analysis.cumDxNorm[lo] + (analysis.cumDxNorm[hi] - analysis.cumDxNorm[lo]) * u,
+    dy: analysis.cumDyNorm[lo] + (analysis.cumDyNorm[hi] - analysis.cumDyNorm[lo]) * u,
+  };
+}
+
 /**
- * Draws a broadcast-style glowing parabolic shot tracer + manual anchor handles.
+ * Renders the analyzed shot (stabilized world-projected glowing tracer + rucv-style red boxes)
+ * synced to `currentTimeSec` during replay.
  */
+export function renderAnalyzedShot(
+  ctx: CanvasRenderingContext2D,
+  rect: VideoDisplayRect,
+  analysis: ShotAnalysisResult,
+  currentTimeSec: number,
+  color: string,
+  style: TracerStyle
+): void {
+  if (currentTimeSec < analysis.impactTimeSec) return;
+
+  const pan = interpolatePanOffset(analysis, currentTimeSec);
+
+  // 1. Broadcast glowing line
+  if (style === 'both' || style === 'line') {
+    const visiblePts = analysis.curveWorldPoints
+      .filter((p) => p.timeSec <= currentTimeSec)
+      .map((p) => normToCanvas({ x: p.wx + pan.dx, y: p.wy + pan.dy }, rect));
+
+    if (visiblePts.length >= 2) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      ctx.beginPath();
+      ctx.moveTo(visiblePts[0].x, visiblePts[0].y);
+      for (let i = 1; i < visiblePts.length; i++) {
+        ctx.lineTo(visiblePts[i].x, visiblePts[i].y);
+      }
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.34;
+      ctx.lineWidth = 13;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 20;
+      ctx.stroke();
+
+      ctx.shadowBlur = 8;
+      ctx.globalAlpha = 0.92;
+      for (let i = 1; i < visiblePts.length; i++) {
+        const u = i / (visiblePts.length - 1);
+        ctx.beginPath();
+        ctx.moveTo(visiblePts[i - 1].x, visiblePts[i - 1].y);
+        ctx.lineTo(visiblePts[i].x, visiblePts[i].y);
+        ctx.lineWidth = 6.8 * (1 - u * 0.5);
+        ctx.stroke();
+      }
+
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = '#ffffff';
+      ctx.globalAlpha = 0.92;
+      for (let i = 1; i < visiblePts.length; i++) {
+        const u = i / (visiblePts.length - 1);
+        ctx.beginPath();
+        ctx.moveTo(visiblePts[i - 1].x, visiblePts[i - 1].y);
+        ctx.lineTo(visiblePts[i].x, visiblePts[i].y);
+        ctx.lineWidth = 2.4 * (1 - u * 0.5);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  // 2. rucv-style crisp red tracking boxes
+  if (style === 'both' || style === 'boxes') {
+    ctx.save();
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 2;
+    const totalSpan = Math.max(0.1, analysis.endTimeSec - analysis.impactTimeSec);
+    for (const box of analysis.trackedWorldBoxes) {
+      if (box.timeSec > currentTimeSec) break;
+      const p = normToCanvas({ x: box.wx + pan.dx, y: box.wy + pan.dy }, rect);
+      const u = (box.timeSec - analysis.impactTimeSec) / totalSpan;
+      const half = Math.max(3.5, 8 - 4 * u);
+      ctx.strokeRect(p.x - half, p.y - half, half * 2, half * 2);
+    }
+    ctx.restore();
+  }
+}
+
 export function renderShotTracer(
   ctx: CanvasRenderingContext2D,
   rect: VideoDisplayRect,
@@ -73,7 +183,6 @@ export function renderShotTracer(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Pass 1: Wide outer broadcast bloom
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < pts.length; i++) {
@@ -81,24 +190,22 @@ export function renderShotTracer(
     }
     ctx.strokeStyle = color;
     ctx.globalAlpha = 0.32;
-    ctx.lineWidth = 14;
+    ctx.lineWidth = 13;
     ctx.shadowColor = color;
-    ctx.shadowBlur = 22;
+    ctx.shadowBlur = 20;
     ctx.stroke();
 
-    // Pass 2: Tapered colored ribbon
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = 8;
     ctx.globalAlpha = 0.9;
     for (let i = 1; i < pts.length; i++) {
       const u = i / (pts.length - 1);
       ctx.beginPath();
       ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
       ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.lineWidth = 7.5 * (1 - u * 0.55);
+      ctx.lineWidth = 7 * (1 - u * 0.55);
       ctx.stroke();
     }
 
-    // Pass 3: Crisp white core
     ctx.shadowBlur = 0;
     ctx.strokeStyle = '#ffffff';
     ctx.globalAlpha = 0.92;
@@ -107,35 +214,13 @@ export function renderShotTracer(
       ctx.beginPath();
       ctx.moveTo(pts[i - 1].x, pts[i - 1].y);
       ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.lineWidth = 2.6 * (1 - u * 0.55);
+      ctx.lineWidth = 2.5 * (1 - u * 0.55);
       ctx.stroke();
     }
-
-    // Apex diamond marker
-    if (progress > 0.55) {
-      const apexPx = normToCanvas(curve.apex, rect);
-      ctx.fillStyle = color;
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(apexPx.x, apexPx.y - 7);
-      ctx.lineTo(apexPx.x + 7, apexPx.y);
-      ctx.lineTo(apexPx.x, apexPx.y + 7);
-      ctx.lineTo(apexPx.x - 7, apexPx.y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-
     ctx.restore();
   }
 
-  // Draw manual anchor handles (Impact, Apex, Landing)
-  const drawAnchor = (
-    pt: NormalizedPoint | null,
-    label: string,
-    accent: string
-  ) => {
+  const drawAnchor = (pt: NormalizedPoint | null, label: string, accent: string) => {
     if (!pt) return;
     const p = normToCanvas(pt, rect);
     ctx.save();
@@ -159,7 +244,7 @@ export function renderShotTracer(
     ctx.restore();
   };
 
-  drawAnchor(anchors.impact, 'IMPACT', '#38bdf8');
+  drawAnchor(anchors.impact, 'TEE', '#38bdf8');
   drawAnchor(anchors.apex, 'APEX', '#facc15');
   drawAnchor(anchors.landing, 'LANDING', '#f97316');
 }
