@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { BlobFilter } from '../blobFilter.ts';
 import { KalmanFilter2D } from '../kalmanFilter.ts';
-import { computeStabilizedTopHat, validateClipDuration } from '../shotAnalyzer.ts';
+import { computeStabilizedTopHat, resolveTeePosition, validateClipDuration } from '../shotAnalyzer.ts';
+import { computeCameraStabilization } from '../stabilizer.ts';
 import { fitShotTrajectory } from '../trajectoryFitter.ts';
 import type { TrackObservation } from '../types.ts';
 
@@ -155,5 +156,48 @@ describe('shotAnalyzer helpers', () => {
     const th = computeStabilizedTopHat(prev, curr, next, w, h, 0, 0, 0, 0);
     expect(th[10 * w + 15]).toBe(50);
     expect(th[2 * w + 2]).toBe(0);
+  });
+
+  it('ignores stray sky tee taps and snaps mat taps to nearest non-tray ball', () => {
+    const clusters = [
+      { wx: 0.62, wy: 0.80, count: 8, persist: 0.9 }, // persistent tray ball
+      { wx: 0.56, wy: 0.84, count: 6, persist: 0.0 }, // true tee ball
+    ];
+
+    // Sky tap ignored -> falls back to vanished tee ball
+    expect(resolveTeePosition({ x: 0.5, y: 0.2 }, clusters)).toEqual({
+      wx: 0.56,
+      wy: 0.84,
+    });
+
+    // Near-mat tap snaps to vanished tee ball
+    expect(resolveTeePosition({ x: 0.57, y: 0.83 }, clusters)).toEqual({
+      wx: 0.56,
+      wy: 0.84,
+    });
+  });
+
+  it('recovers sub-pixel camera pan via Pyramidal LK stabilization', () => {
+    const w = 120;
+    const h = 120;
+    const f0 = new Uint8Array(w * h);
+    const f1 = new Uint8Array(w * h);
+
+    // Textured background grid in upper half
+    const tex = (x: number, y: number) =>
+      Math.round(
+        110 + 50 * Math.sin(x * 0.45) * Math.cos(y * 0.45) + 30 * Math.sin(x * 0.2 + y * 0.3)
+      );
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        f0[y * w + x] = tex(x, y);
+        f1[y * w + x] = tex(x - 4, y + 2); // shifted (+4, -2) px
+      }
+    }
+
+    const { cumDxNorm, cumDyNorm } = computeCameraStabilization([f0, f1], w, h);
+    expect(Math.abs(cumDxNorm[1] * w - 4)).toBeLessThan(0.8);
+    expect(Math.abs(cumDyNorm[1] * h - -2)).toBeLessThan(0.8);
   });
 });

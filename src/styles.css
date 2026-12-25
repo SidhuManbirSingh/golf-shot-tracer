@@ -164,7 +164,8 @@ body,
 
 .banner-error,
 .banner-hint,
-.progress-card {
+.progress-card,
+.tee-floater {
   max-width: 440px;
   width: min(440px, 92%);
   padding: 10px 14px;
@@ -172,6 +173,22 @@ body,
   font-size: 12px;
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+}
+
+.tee-floater {
+  width: auto;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(12, 18, 28, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.pill-btn.save-btn {
+  background: rgba(74, 222, 128, 0.22);
+  border-color: var(--green);
+  color: #dcfce7;
 }
 
 .banner-error {

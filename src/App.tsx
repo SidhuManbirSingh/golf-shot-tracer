@@ -19,11 +19,12 @@ import {
   renderAnalyzedShot,
   renderShotTracer,
 } from './render/tracerRenderer.ts';
+import { exportTracedVideo } from './render/videoExporter.ts';
 
 const DEFAULT_CONFIG: TrackerConfig = {
   sensitivity: 60,
   minBallLuminance: 150,
-  processWidth: 420,
+  processWidth: 340,
   mode: 'hybrid-ml',
   tracerColor: '#f97316',
   tracerStyle: 'both',
@@ -50,21 +51,21 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [anchorEditMode, setAnchorEditMode] = useState<AnchorEditMode>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showTeeHint, setShowTeeHint] = useState(true);
 
-  // Recording & analysis state
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [analysisProgress, setAnalysisProgress] = useState<{
     pct: number;
     label: string;
   } | null>(null);
+  const [exportProgress, setExportProgress] = useState<number | null>(null);
 
   const analysisRef = useRef<ShotAnalysisResult | null>(null);
   const [analysisResult, setAnalysisResult] = useState<ShotAnalysisResult | null>(null);
   const anchorsRef = useRef<ManualAnchors>({ impact: null, apex: null, landing: null });
   const manualCurveRef = useRef<TrajectoryCurve | null>(null);
 
-  // Video replay state
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoTime, setVideoTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
@@ -74,7 +75,6 @@ export function App() {
     configRef.current = config;
   }, [config]);
 
-  // Always preload trained golfball.onnx on startup
   useEffect(() => {
     const client = new MlDetectorClient();
     mlClientRef.current = client;
@@ -99,10 +99,12 @@ export function App() {
     setIsRecording(false);
     setRecordingSec(0);
     setAnalysisProgress(null);
+    setExportProgress(null);
     analysisRef.current = null;
     setAnalysisResult(null);
     anchorsRef.current = { impact: null, apex: null, landing: null };
     manualCurveRef.current = null;
+    setShowTeeHint(true);
 
     videoFileRef.current?.dispose();
     videoFileRef.current = null;
@@ -136,7 +138,7 @@ export function App() {
   }, [activateCamera]);
 
   const runShotAnalysis = useCallback(async (video: HTMLVideoElement) => {
-    setAnalysisProgress({ pct: 2, label: 'Preparing video...' });
+    setAnalysisProgress({ pct: 2, label: 'Reading swing frames...' });
     setNotice(null);
     analysisRef.current = null;
     setAnalysisResult(null);
@@ -171,6 +173,7 @@ export function App() {
       cameraRef.current = null;
       videoFileRef.current?.dispose();
       setNotice(null);
+      setShowTeeHint(false);
       anchorsRef.current = { impact: null, apex: null, landing: null };
       manualCurveRef.current = null;
 
@@ -195,7 +198,6 @@ export function App() {
     [activateCamera, runShotAnalysis]
   );
 
-  // Camera Record Shot -> Auto-discard >15s -> Trace & Replay
   const handleToggleRecord = () => {
     if (isRecording) {
       clearRecordingTimers();
@@ -255,6 +257,7 @@ export function App() {
     recordStartRef.current = performance.now();
     setRecordingSec(0);
     setIsRecording(true);
+    setShowTeeHint(false);
     setNotice(null);
     recorder.start(250);
 
@@ -272,7 +275,47 @@ export function App() {
     }, 100);
   };
 
-  // Overlay render loop synced to video playback
+  const handleSaveVideo = async () => {
+    const video = videoRef.current;
+    if (!video || exportProgress !== null) return;
+    setExportProgress(1);
+    setNotice(null);
+    try {
+      const { blob, filename } = await exportTracedVideo(
+        video,
+        analysisRef.current,
+        manualCurveRef.current,
+        anchorsRef.current,
+        configRef.current.tracerColor,
+        configRef.current.tracerStyle,
+        (pct) => setExportProgress(pct)
+      );
+
+      const file = new File([blob], filename, { type: blob.type });
+      if (
+        typeof navigator.canShare === 'function' &&
+        navigator.canShare({ files: [file] })
+      ) {
+        await navigator.share({ files: [file], title: 'Golf Shot Tracer' });
+      } else {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name !== 'AbortError') {
+        setNotice(err.message || 'Could not export video.');
+      }
+    } finally {
+      setExportProgress(null);
+    }
+  };
+
   useEffect(() => {
     let rafId = 0;
     let disposed = false;
@@ -334,7 +377,6 @@ export function App() {
     };
   }, []);
 
-  // Pointer tap / drag for manual Tee / Landing anchors
   const draggingAnchorRef = useRef<keyof ManualAnchors | null>(null);
 
   const getNormFromPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -361,6 +403,14 @@ export function App() {
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const hit = getNormFromPointer(e);
     if (!hit || !hit.norm) return;
+
+    if (sourceKind === 'camera' && !isRecording && showTeeHint) {
+      if (hit.norm.y >= 0.42) {
+        anchorsRef.current.impact = hit.norm;
+        setShowTeeHint(false);
+      }
+      return;
+    }
 
     if (anchorEditMode) {
       anchorsRef.current[anchorEditMode] = hit.norm;
@@ -397,7 +447,6 @@ export function App() {
     draggingAnchorRef.current = null;
   };
 
-  // Video transport
   const handleTogglePlay = async () => {
     const v = videoRef.current;
     if (!v) return;
@@ -474,6 +523,9 @@ export function App() {
         onReanalyze={() => {
           if (videoRef.current) void runShotAnalysis(videoRef.current);
         }}
+        onSaveVideo={() => void handleSaveVideo()}
+        exportProgress={exportProgress}
+        showTeeHint={showTeeHint}
         settingsOpen={settingsOpen}
         onToggleSettings={(open) =>
           setSettingsOpen((prev) => (typeof open === 'boolean' ? open : !prev))

@@ -15,6 +15,9 @@ interface HudProps {
   analysisProgress: { pct: number; label: string } | null;
   analysisResult: ShotAnalysisResult | null;
   onReanalyze: () => void;
+  onSaveVideo: () => void;
+  exportProgress: number | null;
+  showTeeHint: boolean;
   settingsOpen: boolean;
   onToggleSettings: (open?: boolean) => void;
   anchorEditMode: AnchorEditMode;
@@ -50,6 +53,9 @@ export function Hud({
   analysisProgress,
   analysisResult,
   onReanalyze,
+  onSaveVideo,
+  exportProgress,
+  showTeeHint,
   settingsOpen,
   onToggleSettings,
   anchorEditMode,
@@ -102,7 +108,7 @@ export function Hud({
         </div>
       </header>
 
-      {/* Notice / Progress / Anchor Hint */}
+      {/* Center Floater / Progress / Hint */}
       <div className="hud-center">
         {notice && (
           <div className="banner-error">
@@ -111,6 +117,10 @@ export function Hud({
               OK
             </button>
           </div>
+        )}
+
+        {showTeeHint && sourceKind === 'camera' && !isRecording && !analysisProgress && !notice && (
+          <div className="tee-floater">Tap the ball on the tee (optional)</div>
         )}
 
         {analysisProgress && (
@@ -130,7 +140,8 @@ export function Hud({
 
         {anchorEditMode && (
           <div className="banner-hint">
-            Tap on the video to set <strong>{anchorEditMode === 'impact' ? 'TEE' : anchorEditMode.toUpperCase()}</strong>
+            Tap on the video to set{' '}
+            <strong>{anchorEditMode === 'impact' ? 'TEE' : anchorEditMode.toUpperCase()}</strong>
             <button
               type="button"
               className="mini-clear"
@@ -142,17 +153,14 @@ export function Hud({
         )}
       </div>
 
-      {/* Settings Modal with click-outside backdrop & explicit Close */}
+      {/* Clean Settings Modal */}
       {settingsOpen && (
         <div
           className="modal-backdrop"
           onClick={() => onToggleSettings(false)}
           role="presentation"
         >
-          <section
-            className="settings-sheet"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <section className="settings-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="settings-header">
               <strong>Tracer Settings</strong>
               <button
@@ -179,32 +187,6 @@ export function Hud({
                   </button>
                 ))}
               </div>
-            </div>
-
-            <div className="setting-row">
-              <label>
-                <span>Sensitivity: {config.sensitivity}</span>
-                <input
-                  type="range"
-                  min={15}
-                  max={95}
-                  value={config.sensitivity}
-                  onChange={(e) => onUpdateConfig({ sensitivity: Number(e.target.value) })}
-                />
-              </label>
-            </div>
-
-            <div className="setting-row">
-              <label>
-                <span>Ball Brightness: {config.minBallLuminance}</span>
-                <input
-                  type="range"
-                  min={90}
-                  max={235}
-                  value={config.minBallLuminance}
-                  onChange={(e) => onUpdateConfig({ minBallLuminance: Number(e.target.value) })}
-                />
-              </label>
             </div>
 
             <div className="setting-row">
@@ -277,9 +259,17 @@ export function Hud({
               type="button"
               className="pill-btn active-sky"
               onClick={onReanalyze}
-              disabled={analysisProgress !== null}
+              disabled={analysisProgress !== null || exportProgress !== null}
             >
               Re-Trace
+            </button>
+            <button
+              type="button"
+              className="pill-btn save-btn"
+              onClick={onSaveVideo}
+              disabled={analysisProgress !== null || exportProgress !== null}
+            >
+              {exportProgress !== null ? `Saving ${exportProgress}%` : 'Save Video'}
             </button>
           </div>
         )}
