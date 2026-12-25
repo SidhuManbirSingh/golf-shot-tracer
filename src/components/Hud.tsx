@@ -25,6 +25,7 @@ interface HudProps {
   onClearAnchors: () => void;
   notice: string | null;
   onDismissNotice: () => void;
+  localEngineLabel?: string | null;
 }
 
 const TRACER_COLORS = [
@@ -63,6 +64,7 @@ export function Hud({
   onClearAnchors,
   notice,
   onDismissNotice,
+  localEngineLabel,
 }: HudProps) {
   return (
     <div className="hud-layer">
@@ -92,6 +94,7 @@ export function Hud({
         </div>
 
         <div className="hud-stats">
+          {localEngineLabel && <span className="badge">{localEngineLabel}</span>}
           {analysisResult && (
             <span className="badge flight">
               {analysisResult.flightTimeSec.toFixed(2)}s
