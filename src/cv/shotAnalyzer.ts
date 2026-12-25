@@ -425,30 +425,29 @@ export async function analyzeRecordedShot(
     }
   }
 
-  // Detect impact frame t0
+  // Detect impact frame t0: require sustained absence (>0.28s) so 1-2 frame clubhead occlusion never triggers early
   let t0 = Math.min(frameCount - 10, 10);
   if (hasMl) {
-    // Coarse-to-fine impact search (fast!)
-    let lastPresent = 6;
-    for (let i = 6; i < frameCount - 6; i += 3) {
+    let lastPresent = 0;
+    for (let i = 0; i < frameCount - 6; i += 3) {
       const tx = teeWx + cumDxNorm[i];
       const ty = teeWy + cumDyNorm[i];
       const rgba = await captureFrameRgba(video, times[i], mlCanvas, mlCtx);
-      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, makeRoi(tx, ty, 0.22, 0.16), 0.15);
-      const hit = dets.some((d) => Math.hypot(d.centroid.x - tx, d.centroid.y - ty) <= 0.045);
+      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, makeRoi(tx, ty, 0.22, 0.16), 0.12);
+      const hit = dets.some((d) => Math.hypot(d.centroid.x - tx, d.centroid.y - ty) <= 0.055);
       if (hit) {
         lastPresent = i;
-      } else if (i > lastPresent + 3 && lastPresent >= 8) {
+      } else if (lastPresent > 0 && times[i] - times[lastPresent] > 0.28) {
         break;
       }
     }
     t0 = lastPresent;
-    for (let i = lastPresent; i < Math.min(frameCount - 4, lastPresent + 4); i++) {
+    for (let i = lastPresent; i < Math.min(frameCount - 4, lastPresent + 5); i++) {
       const tx = teeWx + cumDxNorm[i];
       const ty = teeWy + cumDyNorm[i];
       const rgba = await captureFrameRgba(video, times[i], mlCanvas, mlCtx);
-      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, makeRoi(tx, ty, 0.22, 0.16), 0.15);
-      if (dets.some((d) => Math.hypot(d.centroid.x - tx, d.centroid.y - ty) <= 0.045)) {
+      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, makeRoi(tx, ty, 0.22, 0.16), 0.12);
+      if (dets.some((d) => Math.hypot(d.centroid.x - tx, d.centroid.y - ty) <= 0.055)) {
         t0 = i;
       }
     }
