@@ -33,6 +33,14 @@ export class MlDetectorClient {
       this.worker = new Worker(new URL('./onnxWorker.ts', import.meta.url), {
         type: 'module',
       });
+      this.worker.onerror = (err) => {
+        this.status = 'error';
+        this.lastError = err.message || 'Worker failed to load';
+        this.onStatusChange?.(this.status, this.backend, this.lastError);
+        for (const resolve of this.pending.values()) resolve([]);
+        this.pending.clear();
+        for (const w of this.readyWaiters.splice(0)) w(false);
+      };
       this.worker.onmessage = (e: MessageEvent) => {
         const msg = e.data;
         if (msg.type === 'READY') {

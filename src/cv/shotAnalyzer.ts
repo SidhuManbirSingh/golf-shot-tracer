@@ -19,9 +19,6 @@ export function validateClipDuration(durationSec: number): string | null {
   return null;
 }
 
-/**
- * Estimates per-frame camera translation (dx, dy) in pixels using sparse background patch matching.
- */
 export function estimateFrameShift(
   prevLum: Uint8Array,
   currLum: Uint8Array,
@@ -33,7 +30,6 @@ export function estimateFrameShift(
   const dxs: number[] = [];
   const dys: number[] = [];
 
-  // Sample upper & right background grid (avoiding golfer on lower-left)
   const xs = [0.22, 0.38, 0.54, 0.70, 0.84];
   const ys = [0.18, 0.30, 0.42, 0.54];
 
@@ -51,7 +47,6 @@ export function estimateFrameShift(
         continue;
       }
 
-      // Check local variance so we skip flat uniform patches
       let sum = 0;
       let sumSq = 0;
       let cnt = 0;
@@ -141,7 +136,14 @@ export function computeStabilizedTopHat(
       if (bgMin >= 165) {
         const darkDiff = bgMin - cVal;
         const brightDiff = cVal - bgMax;
-        out[row + x] = darkDiff > brightDiff ? (darkDiff > 0 ? darkDiff : 0) : (brightDiff > 0 ? brightDiff : 0);
+        out[row + x] =
+          darkDiff > brightDiff
+            ? darkDiff > 0
+              ? darkDiff
+              : 0
+            : brightDiff > 0
+              ? brightDiff
+              : 0;
       } else {
         const diff = cVal - bgMax;
         out[row + x] = diff > 0 ? diff : 0;
@@ -184,7 +186,8 @@ function findTopHatBlobsInRoi(
       const lIdx = ly * rw + lx;
       if (visited[lIdx]) continue;
       const gIdx = (ry1 + ly) * w + (rx1 + lx);
-      if (tophat[gIdx] < minDiff || lum[gIdx] < minLum) continue;
+      if (tophat[gIdx] < minDiff) continue;
+      if (lum[gIdx] < minLum && lum[gIdx] < 165) continue;
 
       let head = 0;
       let tail = 0;
@@ -213,7 +216,7 @@ function findTopHatBlobsInRoi(
         if (cx > maxX) maxX = cx;
         if (cy < minY) minY = cy;
         if (cy > maxY) maxY = cy;
-        if (lum[gi] > peak) peak = lum[gi];
+        if (tophat[gi] > peak) peak = tophat[gi];
 
         const neighbors = [
           cx > 0 ? cur - 1 : -1,
@@ -226,7 +229,7 @@ function findTopHatBlobsInRoi(
           const nx = n % rw;
           const ny = (n / rw) | 0;
           const ngi = (ry1 + ny) * w + (rx1 + nx);
-          if (tophat[ngi] >= minDiff && lum[ngi] >= minLum) {
+          if (tophat[ngi] >= minDiff && (lum[ngi] >= minLum || lum[ngi] >= 165)) {
             visited[n] = 1;
             queue[tail++] = n;
           }
@@ -245,7 +248,7 @@ function findTopHatBlobsInRoi(
       blobs.push({
         x: (sumX / area + 0.5) / w,
         y: (sumY / area + 0.5) / h,
-        score: Math.min(0.95, peak / 255),
+        score: Math.min(0.95, peak / 80),
       });
     }
   }
@@ -259,23 +262,52 @@ function makeRoi(cx: number, cy: number, sizeW: number, sizeH: number): BBox {
   return { x, y, w: Math.min(1, sizeW), h: Math.min(1, sizeH) };
 }
 
+/**
+ * Bulletproof video seek:
+ * - Resolves immediately if already at target time with decoded frame
+ * - Clamps within [0, duration - 0.015]
+ * - Uses a 500ms safety timeout so seeked never deadlocks on Safari/Chrome
+ */
 function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
+  const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 15;
+  const target = Math.max(0, Math.min(Math.max(0, dur - 0.015), timeSec));
+
+  if (Math.abs(video.currentTime - target) < 0.004 && video.readyState >= 2) {
+    return Promise.resolve();
+  }
+
   return new Promise((resolve) => {
-    const onSeeked = () => {
-      video.removeEventListener('seeked', onSeeked);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener('seeked', finish);
+      window.clearTimeout(timer);
       resolve();
     };
-    video.addEventListener('seeked', onSeeked);
-    video.currentTime = timeSec;
+    const timer = window.setTimeout(finish, 500);
+    video.addEventListener('seeked', finish);
+    video.currentTime = target;
   });
 }
 
+function yieldToPaint(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
+}
+
+async function captureFrameRgba(
+  video: HTMLVideoElement,
+  timeSec: number,
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D
+): Promise<Uint8ClampedArray> {
+  await seekVideo(video, timeSec);
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  return ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+}
+
 /**
- * Post-shot frame-by-frame analyzer:
- * 1. Stabilizes camera pan
- * 2. Locks onto the stationary tee ball & detects exact impact frame
- * 3. Runs cropped ONNX + 3-frame temporal top-hat inside a sliding Kalman box
- * 4. Fits a stabilized ballistic curve projected per-frame
+ * Post-shot frame-by-frame analyzer (low-memory, on-demand ML ROI capture, zero seek deadlock).
  */
 export async function analyzeRecordedShot(
   video: HTMLVideoElement,
@@ -294,10 +326,11 @@ export async function analyzeRecordedShot(
   const vw = video.videoWidth || 720;
   const vh = video.videoHeight || 1280;
 
-  // Working luminance buffer (~360px wide) + higher-res ML crop buffer (~720px wide)
-  const w = Math.min(420, vw);
-  const h = Math.max(180, Math.round((vh / vw) * w));
-  const mlW = Math.min(720, vw);
+  // Compact working luminance buffer (~320px wide) -> <35 MB total across whole clip
+  const w = Math.min(340, vw);
+  const h = Math.max(160, Math.round((vh / vw) * w));
+  // Single reused canvas for on-demand ONNX ROI crops (zero per-frame RAM array)
+  const mlW = Math.min(640, vw);
   const mlH = Math.max(240, Math.round((vh / vw) * mlW));
 
   const workCanvas = document.createElement('canvas');
@@ -310,24 +343,18 @@ export async function analyzeRecordedShot(
   mlCanvas.height = mlH;
   const mlCtx = mlCanvas.getContext('2d', { willReadFrequently: true })!;
 
-  // Elastic frame timestamps: 60 fps (0.2x pace) for the launch window, 30 fps (0.5x) for flight
+  // Elastic sampling timestamps: 60fps across swing/launch (0.4s..3.6s), 28fps elsewhere
   const times: number[] = [];
   let cursor = 0;
-  while (cursor < duration - 0.01 && times.length < 520) {
+  while (cursor < duration - 0.015 && times.length < 440) {
     times.push(cursor);
-    // Use dense 60fps sampling across the middle swing/launch window (0.5s..3.5s)
-    const dt = cursor >= 0.4 && cursor <= 3.6 ? 1 / 60 : 1 / 30;
-    cursor += dt;
+    cursor += cursor >= 0.4 && cursor <= 3.6 ? 1 / 60 : 1 / 28;
   }
   const frameCount = times.length;
-
   const lums: Uint8Array[] = [];
-  const mlFrames: Uint8ClampedArray[] = [];
 
   for (let i = 0; i < frameCount; i++) {
-    const tSec = times[i];
-    await seekVideo(video, tSec);
-
+    await seekVideo(video, times[i]);
     workCtx.drawImage(video, 0, 0, w, h);
     const workRgba = workCtx.getImageData(0, 0, w, h).data;
     const lum = new Uint8Array(w * h);
@@ -336,16 +363,15 @@ export async function analyzeRecordedShot(
     }
     lums.push(lum);
 
-    mlCtx.drawImage(video, 0, 0, mlW, mlH);
-    mlFrames.push(new Uint8ClampedArray(mlCtx.getImageData(0, 0, mlW, mlH).data));
-
-    if (i % 4 === 0) {
+    if (i % 6 === 0) {
       onProgress(Math.round((i / frameCount) * 45), 'Reading swing frames...');
+      await yieldToPaint();
     }
   }
 
   // 1. Camera stabilization
   onProgress(48, 'Stabilizing camera...');
+  await yieldToPaint();
   const cumDxNorm = new Array<number>(frameCount).fill(0);
   const cumDyNorm = new Array<number>(frameCount).fill(0);
   for (let i = 1; i < frameCount; i++) {
@@ -354,10 +380,11 @@ export async function analyzeRecordedShot(
     cumDyNorm[i] = cumDyNorm[i - 1] + dy / h;
   }
 
-  // 2. Lock onto tee ball & find exact impact frame t0
+  // 2. True Tee-Ball Lock (rejecting static tray balls) & impact frame t0
   onProgress(55, 'Locating tee & impact...');
+  await yieldToPaint();
   if (mlClient && mlClient.getStatus() === 'loading') {
-    await mlClient.waitUntilReady(8000);
+    await mlClient.waitUntilReady(6000);
   }
   const hasMl = mlClient?.getStatus() === 'ready';
 
@@ -367,8 +394,10 @@ export async function analyzeRecordedShot(
   if (!manualAnchors.impact && hasMl) {
     const matRoi: BBox = { x: 0.30, y: 0.52, w: 0.65, h: 0.44 };
     const teeCands: Array<{ wx: number; wy: number }> = [];
-    for (let i = 0; i < Math.floor(frameCount * 0.55); i += 4) {
-      const dets = await mlClient!.detectRoi(mlFrames[i], mlW, mlH, matRoi, 0.22);
+    const earlyEnd = Math.floor(frameCount * 0.45);
+    for (let i = 0; i < earlyEnd; i += Math.max(4, Math.floor(earlyEnd / 8))) {
+      const rgba = await captureFrameRgba(video, times[i], mlCanvas, mlCtx);
+      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, matRoi, 0.18);
       for (const d of dets) {
         teeCands.push({
           wx: d.centroid.x - cumDxNorm[i],
@@ -376,36 +405,58 @@ export async function analyzeRecordedShot(
         });
       }
     }
-    let bestCluster: Array<{ wx: number; wy: number }> = [];
+
+    const clusters: Array<{ wx: number; wy: number; count: number }> = [];
     for (const p of teeCands) {
+      if (clusters.some((c) => Math.hypot(c.wx - p.wx, c.wy - p.wy) <= 0.035)) continue;
       const cl = teeCands.filter((q) => Math.hypot(q.wx - p.wx, q.wy - p.wy) <= 0.03);
-      if (cl.length > bestCluster.length) bestCluster = cl;
+      if (cl.length >= 2) {
+        clusters.push({
+          wx: cl.reduce((s, q) => s + q.wx, 0) / cl.length,
+          wy: cl.reduce((s, q) => s + q.wy, 0) / cl.length,
+          count: cl.length,
+        });
+      }
     }
-    if (bestCluster.length >= 2) {
-      teeWx = bestCluster.reduce((s, p) => s + p.wx, 0) / bestCluster.length;
-      teeWy = bestCluster.reduce((s, p) => s + p.wy, 0) / bestCluster.length;
+    if (clusters.length > 0) {
+      clusters.sort((a, b) => b.count - a.count);
+      teeWx = clusters[0].wx;
+      teeWy = clusters[0].wy;
     }
   }
 
-  // Detect impact frame t0 (last frame where ball is present at tee)
+  // Detect impact frame t0
   let t0 = Math.min(frameCount - 10, 10);
   if (hasMl) {
-    for (let i = 6; i < frameCount - 6; i++) {
+    // Coarse-to-fine impact search (fast!)
+    let lastPresent = 6;
+    for (let i = 6; i < frameCount - 6; i += 3) {
       const tx = teeWx + cumDxNorm[i];
       const ty = teeWy + cumDyNorm[i];
-      const teeRoi = makeRoi(tx, ty, 0.22, 0.16);
-      const dets = await mlClient!.detectRoi(mlFrames[i], mlW, mlH, teeRoi, 0.18);
+      const rgba = await captureFrameRgba(video, times[i], mlCanvas, mlCtx);
+      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, makeRoi(tx, ty, 0.22, 0.16), 0.15);
       const hit = dets.some((d) => Math.hypot(d.centroid.x - tx, d.centroid.y - ty) <= 0.045);
       if (hit) {
-        t0 = i;
-      } else if (i > t0 + 1 && t0 >= 8) {
+        lastPresent = i;
+      } else if (i > lastPresent + 3 && lastPresent >= 8) {
         break;
+      }
+    }
+    t0 = lastPresent;
+    for (let i = lastPresent; i < Math.min(frameCount - 4, lastPresent + 4); i++) {
+      const tx = teeWx + cumDxNorm[i];
+      const ty = teeWy + cumDyNorm[i];
+      const rgba = await captureFrameRgba(video, times[i], mlCanvas, mlCtx);
+      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, makeRoi(tx, ty, 0.22, 0.16), 0.15);
+      if (dets.some((d) => Math.hypot(d.centroid.x - tx, d.centroid.y - ty) <= 0.045)) {
+        t0 = i;
       }
     }
   }
 
   // 3. Sliding-box follow from tee
   onProgress(65, 'Tracking ball flight...');
+  await yieldToPaint();
   const sensNorm = Math.max(0, Math.min(100, config.sensitivity)) / 100;
   const minDiff = Math.round(22 - sensNorm * 12);
   const minLum = Math.max(85, config.minBallLuminance - 45);
@@ -418,12 +469,13 @@ export async function analyzeRecordedShot(
   let curWy = teeWy;
   let vx = 0;
   let vy = 0;
-  const gravity = 0.0014; // normalized / frame^2
+  const gravity = 0.0012;
 
   const getCands = async (i: number, roi: BBox, allowStreak: boolean) => {
     const out: Array<{ wx: number; wy: number; score: number; source: 'yolo' | 'tophat' }> = [];
     if (hasMl) {
-      const dets = await mlClient!.detectRoi(mlFrames[i], mlW, mlH, roi, 0.06);
+      const rgba = await captureFrameRgba(video, times[i], mlCanvas, mlCtx);
+      const dets = await mlClient!.detectRoi(rgba, mlW, mlH, roi, 0.05);
       for (const d of dets) {
         if (Math.max(d.bbox.w, d.bbox.h) > 0.12) continue;
         out.push({
@@ -459,23 +511,23 @@ export async function analyzeRecordedShot(
     return out;
   };
 
-  // Launch phase (t0+1 .. t0+10)
-  for (let i = t0 + 1; i < Math.min(frameCount, t0 + 11); i++) {
+  // Elastic 0.2x launch window (first ~0.45s from t0)
+  for (let i = t0 + 1; i < frameCount && times[i] - times[t0] <= 0.45; i++) {
     const txCur = curWx + cumDxNorm[i];
     const tyCur = curWy + cumDyNorm[i];
     const roi: BBox =
       tracked.length === 1
         ? {
-            x: Math.max(0, txCur - 0.05),
+            x: Math.max(0, txCur - 0.08),
             y: Math.max(0, tyCur - 0.27),
-            w: Math.min(1, 0.30),
+            w: Math.min(1, 0.34),
             h: Math.min(1, 0.25),
           }
         : makeRoi(curWx + vx + cumDxNorm[i], curWy + vy + 0.5 * gravity + cumDyNorm[i], 0.28, 0.22);
 
-    const cands = await getCands(i, roi, i - t0 <= 5);
+    const cands = await getCands(i, roi, times[i] - times[t0] <= 0.25);
     const valid = cands
-      .filter((c) => c.wx >= teeWx - 0.05 && c.wy < curWy - 0.004)
+      .filter((c) => c.wx >= teeWx - 0.06 && c.wy < curWy - 0.003)
       .map((c) => {
         if (tracked.length === 1) {
           const dTee = Math.hypot(c.wx - teeWx, c.wy - teeWy);
@@ -500,27 +552,30 @@ export async function analyzeRecordedShot(
     }
   }
 
-  // Flight follow with Kalman coasting
+  // Flight follow (step at ~30fps through apex & 1st bounce)
   let missed = 0;
-  const maxFlightIdx = frameCount - 1;
   if (tracked.length >= 2) {
     const startFollow = tracked[tracked.length - 1].idx + 1;
-    for (let i = startFollow; i <= maxFlightIdx; i++) {
+    for (let i = startFollow; i < frameCount; i++) {
       if (times[i] - times[t0] > 4.6) break;
-      vx *= 0.985;
-      vy = vy * 0.985 + gravity;
-      const predWx = curWx + vx;
-      const predWy = curWy + vy;
+      // In the 60fps window, step every 2nd frame once past launch to keep analysis snappy
+      if (times[i] <= 3.6 && (i - startFollow) % 2 === 1) continue;
+
+      const stepScale = times[i] <= 3.6 ? 2 : 1;
+      vx *= Math.pow(0.985, stepScale);
+      vy = vy * Math.pow(0.985, stepScale) + gravity * stepScale;
+      const predWx = curWx + vx * stepScale;
+      const predWy = curWy + vy * stepScale;
       const px = predWx + cumDxNorm[i];
       const py = predWy + cumDyNorm[i];
-      if (py > 0.64) break;
+      if (py > teeWy - 0.05) break;
 
       const boxSize = missed < 3 ? 0.24 : 0.34;
       const roi = makeRoi(px, py, boxSize, boxSize * (w / h));
       const cands = await getCands(i, roi, false);
       const gate = 0.08 + missed * 0.015;
       const near = cands.filter(
-        (c) => c.wy + cumDyNorm[i] < 0.62 && Math.hypot(c.wx - predWx, c.wy - predWy) <= gate
+        (c) => c.wy + cumDyNorm[i] < teeWy - 0.07 && Math.hypot(c.wx - predWx, c.wy - predWy) <= gate
       );
 
       if (near.length > 0) {
@@ -532,8 +587,8 @@ export async function analyzeRecordedShot(
               5 * Math.hypot(a.wx - predWx, a.wy - predWy))
         );
         const best = near[0];
-        vx = 0.6 * vx + 0.4 * (best.wx - curWx);
-        vy = 0.6 * vy + 0.4 * (best.wy - curWy);
+        vx = 0.6 * vx + (0.4 * (best.wx - curWx)) / stepScale;
+        vy = 0.6 * vy + (0.4 * (best.wy - curWy)) / stepScale;
         curWx = best.wx;
         curWy = best.wy;
         tracked.push({ idx: i, wx: curWx, wy: curWy, source: best.source });
@@ -542,14 +597,15 @@ export async function analyzeRecordedShot(
         curWx = predWx;
         curWy = predWy;
         missed++;
-        if (missed > 32) break;
+        if (missed > 24) break;
       }
 
-      if (i % 5 === 0) {
+      if (i % 6 === 0) {
         onProgress(
-          65 + Math.round(((i - startFollow) / Math.max(1, maxFlightIdx - startFollow)) * 30),
+          65 + Math.round(((i - startFollow) / Math.max(1, frameCount - startFollow)) * 30),
           'Tracking ball flight...'
         );
+        await yieldToPaint();
       }
     }
   }
@@ -571,9 +627,9 @@ export async function analyzeRecordedShot(
   const carryTracked = tracked.slice(0, bounceSlice);
 
   onProgress(97, 'Fitting shot tracer...');
+  await yieldToPaint();
   const endIdx = carryTracked[carryTracked.length - 1].idx;
 
-  // Build smooth curve through carry points up to 1st bounce
   const curveWorldPoints: Array<{ timeSec: number; wx: number; wy: number }> = [];
   if (carryTracked.length >= 2) {
     const rawWx = new Float64Array(endIdx - t0 + 1);

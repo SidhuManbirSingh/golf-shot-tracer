@@ -4,6 +4,7 @@ import type { BBox, MlDetection } from '../cv/types.ts';
 const ortBase = new URL('../ort/', self.location.href).href;
 ort.env.wasm.wasmPaths = ortBase;
 ort.env.wasm.simd = true;
+ort.env.wasm.proxy = false;
 ort.env.wasm.numThreads = self.crossOriginIsolated
   ? Math.min(4, self.navigator?.hardwareConcurrency || 2)
   : 1;
