@@ -3,6 +3,12 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum Theme {
+    static let paper = Color(red: 0.87, green: 0.87, blue: 0.87)
+    static let ink = Color(red: 0.05, green: 0.05, blue: 0.05)
+    static let safetyOrange = Color(red: 1.00, green: 0.48, blue: 0.00)
+}
+
 @main
 struct GolfShotTracerApp: App {
     @StateObject private var modelManager = ModelManager()
@@ -11,7 +17,7 @@ struct GolfShotTracerApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(modelManager)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(.light)
         }
     }
 }
@@ -34,24 +40,56 @@ struct ContentView: View {
     @State private var teeAnchorNorm: CGPoint?
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                // Video Preview
+        ZStack {
+            Theme.paper.ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                // Editorial Bold Header: GOLF SHOT / TRACER + outlined v1.0.0 pill
+                VStack(alignment: .leading, spacing: -6) {
+                    Text("GOLF SHOT")
+                        .font(.system(size: 40, weight: .black))
+                        .foregroundStyle(Theme.ink)
+                        .tracking(-1.0)
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("TRACER")
+                            .font(.system(size: 40, weight: .black))
+                            .foregroundStyle(Theme.ink)
+                            .tracking(-1.0)
+
+                        Button {
+                            showModelSheet = true
+                        } label: {
+                            Text("v\(modelManager.activeVersion)")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Theme.ink, lineWidth: 1.8)
+                                )
+                        }
+                        Spacer()
+                    }
+                }
+                .padding(.top, 4)
+
+                // Outlined Video Preview Frame
                 ZStack {
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(Color.black.opacity(0.6))
+                    RoundedRectangle(cornerRadius: 20)
+                        .fill(Color.black)
 
                     if let url = tracedVideoURL ?? inputVideoURL {
                         VideoPlayer(player: AVPlayer(url: url))
-                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .clipShape(RoundedRectangle(cornerRadius: 20))
                     } else {
                         VStack(spacing: 10) {
                             Image(systemName: "figure.golf")
-                                .font(.system(size: 48))
-                                .foregroundStyle(.orange)
+                                .font(.system(size: 48, weight: .bold))
+                                .foregroundStyle(Theme.safetyOrange)
                             Text("Select a swing video to trace")
-                                .font(.headline)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.white.opacity(0.85))
                         }
                     }
 
@@ -59,82 +97,111 @@ struct ContentView: View {
                         VStack(spacing: 8) {
                             ProgressView(value: progress)
                                 .progressViewStyle(.linear)
-                                .tint(.orange)
-                                .padding(.horizontal, 32)
+                                .tint(Theme.safetyOrange)
+                                .padding(.horizontal, 28)
                             Text(statusText)
-                                .font(.caption.monospacedDigit())
+                                .font(.caption.bold().monospacedDigit())
                                 .foregroundStyle(.white)
                         }
                         .padding()
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        .background(Theme.ink.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
                     }
                 }
                 .frame(maxHeight: .infinity)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20)
+                        .stroke(Theme.ink, lineWidth: 2.5)
+                )
 
-                // Stats & Carry Badge
-                if let a = analysis {
-                    HStack(spacing: 12) {
-                        statPill(title: "Carry", value: a.estCarryMeters.map { "~\($0)m" } ?? "—")
-                        statPill(title: "Flight", value: String(format: "%.2fs", a.flightTimeSec))
-                        statPill(title: "Frames", value: "\(a.detections.count) pts")
-                        statPill(title: "Model", value: "v\(a.modelVersion)")
-                    }
+                // Outlined Stats Row
+                HStack(spacing: 8) {
+                    statPill(
+                        title: "Carry",
+                        value: analysis?.estCarryMeters.map { "~\($0)m" } ?? "—"
+                    )
+                    statPill(
+                        title: "Flight",
+                        value: analysis.map { String(format: "%.2fs", $0.flightTimeSec) } ?? "—"
+                    )
+                    statPill(
+                        title: "Frames",
+                        value: analysis.map { "\($0.detections.count) pts" } ?? "—"
+                    )
+                    statPill(
+                        title: "Model",
+                        value: "v\(modelManager.activeVersion)"
+                    )
                 }
 
                 if let err = errorMessage ?? modelManager.lastError {
                     Text(err)
-                        .font(.caption)
+                        .font(.caption.bold())
                         .foregroundStyle(.red)
                         .multilineTextAlignment(.center)
                 }
 
-                // Bottom Controls
-                HStack(spacing: 12) {
+                // Bottom Action Buttons (Solid Orange Primary + Outlined Secondary)
+                HStack(spacing: 10) {
                     PhotosPicker(selection: $selectedItem, matching: .videos) {
-                        Label("Pick Video", systemImage: "video.badge.plus")
+                        Text("Pick Video")
+                            .font(.system(size: 16, weight: .heavy))
+                            .foregroundStyle(Theme.ink)
                             .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Theme.safetyOrange, in: RoundedRectangle(cornerRadius: 14))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
 
                     if let url = tracedVideoURL {
                         ShareLink(item: url) {
-                            Label("Save / Share", systemImage: "square.and.arrow.up")
+                            Text("Save / Share")
+                                .font(.system(size: 16, weight: .heavy))
+                                .foregroundStyle(Theme.ink)
                                 .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Theme.paper, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(Theme.ink, lineWidth: 2)
+                                )
                         }
-                        .buttonStyle(.bordered)
+                    } else {
+                        Button {
+                            showModelSheet = true
+                        } label: {
+                            Text("Save / Share")
+                                .font(.system(size: 16, weight: .heavy))
+                                .foregroundStyle(Theme.ink.opacity(0.4))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Theme.paper, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(Theme.ink.opacity(0.4), lineWidth: 2)
+                                )
+                        }
+                        .disabled(true)
                     }
                 }
             }
-            .padding()
-            .navigationTitle("Golf Shot Tracer")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showModelSheet = true
-                    } label: {
-                        Label("v\(modelManager.activeVersion)", systemImage: "cpu")
-                    }
-                }
-            }
-            .onChange(of: selectedItem) { _, item in
-                guard let item else { return }
-                Task { await handlePickedVideo(item) }
-            }
-            .sheet(isPresented: $showModelSheet) {
-                modelManagerSheet
-            }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.data, .folder],
-                allowsMultipleSelection: false
-            ) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    do {
-                        try modelManager.installCustomModel(from: url, versionLabel: newModelVersion)
-                    } catch {
-                        errorMessage = error.localizedDescription
-                    }
+            .padding(18)
+        }
+        .onChange(of: selectedItem) { _, item in
+            guard let item else { return }
+            Task { await handlePickedVideo(item) }
+        }
+        .sheet(isPresented: $showModelSheet) {
+            modelManagerSheet
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.data, .folder],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                do {
+                    try modelManager.installCustomModel(from: url, versionLabel: newModelVersion)
+                } catch {
+                    errorMessage = error.localizedDescription
                 }
             }
         }
@@ -170,12 +237,20 @@ struct ContentView: View {
 
     private func statPill(title: String, value: String) -> some View {
         VStack(spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.bold().monospacedDigit())
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundStyle(Theme.ink.opacity(0.65))
+            Text(value)
+                .font(.subheadline.weight(.black).monospacedDigit())
+                .foregroundStyle(Theme.ink)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 10)
+        .background(Theme.paper, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Theme.ink, lineWidth: 1.8)
+        )
     }
 
     private func handlePickedVideo(_ item: PhotosPickerItem) async {

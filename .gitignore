@@ -3,6 +3,7 @@ dist
 public/ort
 backend/.venv
 backend/outputs
+backend/__pycache__
 .DS_Store
 *.local
 *.log
