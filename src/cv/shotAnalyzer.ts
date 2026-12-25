@@ -102,8 +102,9 @@ export function estimateFrameShift(
 }
 
 /**
- * Computes 3-frame stabilized temporal top-hat: max(0, curr - max(warpedPrev, warpedNext)).
- * Cancels static range balls, yardage posts, and clouds while highlighting moving bright balls.
+ * Computes 3-frame stabilized bidirectional temporal innovation:
+ * - Positive top-hat `curr - max(prev, next)` for bright balls on dark sky / green turf
+ * - Negative silhouette `min(prev, next) - curr` where background >= 165 (overcast white sky)
  */
 export function computeStabilizedTopHat(
   prevLum: Uint8Array,
@@ -131,9 +132,20 @@ export function computeStabilizedTopHat(
     for (let x = 0; x < w; x++) {
       const xp = Math.max(0, Math.min(w - 1, x - dpx));
       const xn = Math.max(0, Math.min(w - 1, x - dnx));
-      const bg = Math.max(prevLum[rowP + xp], nextLum[rowN + xn]);
-      const diff = currLum[row + x] - bg;
-      out[row + x] = diff > 0 ? diff : 0;
+      const pVal = prevLum[rowP + xp];
+      const nVal = nextLum[rowN + xn];
+      const cVal = currLum[row + x];
+      const bgMax = pVal > nVal ? pVal : nVal;
+      const bgMin = pVal < nVal ? pVal : nVal;
+
+      if (bgMin >= 165) {
+        const darkDiff = bgMin - cVal;
+        const brightDiff = cVal - bgMax;
+        out[row + x] = darkDiff > brightDiff ? (darkDiff > 0 ? darkDiff : 0) : (brightDiff > 0 ? brightDiff : 0);
+      } else {
+        const diff = cVal - bgMax;
+        out[row + x] = diff > 0 ? diff : 0;
+      }
     }
   }
   return out;
@@ -298,18 +310,23 @@ export async function analyzeRecordedShot(
   mlCanvas.height = mlH;
   const mlCtx = mlCanvas.getContext('2d', { willReadFrequently: true })!;
 
-  const sampleFps = 30;
-  const dt = 1 / sampleFps;
-  const frameCount = Math.min(450, Math.max(8, Math.floor(duration * sampleFps)));
+  // Elastic frame timestamps: 60 fps (0.2x pace) for the launch window, 30 fps (0.5x) for flight
+  const times: number[] = [];
+  let cursor = 0;
+  while (cursor < duration - 0.01 && times.length < 520) {
+    times.push(cursor);
+    // Use dense 60fps sampling across the middle swing/launch window (0.5s..3.5s)
+    const dt = cursor >= 0.4 && cursor <= 3.6 ? 1 / 60 : 1 / 30;
+    cursor += dt;
+  }
+  const frameCount = times.length;
 
   const lums: Uint8Array[] = [];
   const mlFrames: Uint8ClampedArray[] = [];
-  const times: number[] = [];
 
   for (let i = 0; i < frameCount; i++) {
-    const tSec = Math.min(duration - 0.01, i * dt);
+    const tSec = times[i];
     await seekVideo(video, tSec);
-    times.push(tSec);
 
     workCtx.drawImage(video, 0, 0, w, h);
     const workRgba = workCtx.getImageData(0, 0, w, h).data;
@@ -485,10 +502,11 @@ export async function analyzeRecordedShot(
 
   // Flight follow with Kalman coasting
   let missed = 0;
-  const maxFlightIdx = Math.min(frameCount - 1, t0 + Math.round(4.6 * sampleFps));
+  const maxFlightIdx = frameCount - 1;
   if (tracked.length >= 2) {
     const startFollow = tracked[tracked.length - 1].idx + 1;
     for (let i = startFollow; i <= maxFlightIdx; i++) {
+      if (times[i] - times[t0] > 4.6) break;
       vx *= 0.985;
       vy = vy * 0.985 + gravity;
       const predWx = curWx + vx;
@@ -536,18 +554,33 @@ export async function analyzeRecordedShot(
     }
   }
 
-  onProgress(97, 'Fitting shot tracer...');
-  const endIdx = tracked[tracked.length - 1].idx;
+  // First-Bounce cutoff & Carry Distance estimation
+  let apexIdx = 0;
+  for (let k = 1; k < tracked.length; k++) {
+    if (tracked[k].wy < tracked[apexIdx].wy) apexIdx = k;
+  }
+  let bounceSlice = tracked.length;
+  for (let k = Math.max(apexIdx + 2, 3); k < tracked.length - 1; k++) {
+    const dyPrev = tracked[k].wy - tracked[k - 1].wy;
+    const dyNext = tracked[k + 1].wy - tracked[k].wy;
+    if (dyPrev > 0.001 && dyNext <= 0.0003) {
+      bounceSlice = k + 1;
+      break;
+    }
+  }
+  const carryTracked = tracked.slice(0, bounceSlice);
 
-  // Build smooth piecewise Catmull-Rom / moving-average curve through tracked world points
+  onProgress(97, 'Fitting shot tracer...');
+  const endIdx = carryTracked[carryTracked.length - 1].idx;
+
+  // Build smooth curve through carry points up to 1st bounce
   const curveWorldPoints: Array<{ timeSec: number; wx: number; wy: number }> = [];
-  if (tracked.length >= 2) {
-    // Interpolate linearly per frame between tracked points, then apply 3-pass smoothing preserving endpoints
+  if (carryTracked.length >= 2) {
     const rawWx = new Float64Array(endIdx - t0 + 1);
     const rawWy = new Float64Array(endIdx - t0 + 1);
-    for (let k = 0; k < tracked.length - 1; k++) {
-      const a = tracked[k];
-      const b = tracked[k + 1];
+    for (let k = 0; k < carryTracked.length - 1; k++) {
+      const a = carryTracked[k];
+      const b = carryTracked[k + 1];
       const span = Math.max(1, b.idx - a.idx);
       for (let f = a.idx; f <= b.idx; f++) {
         const u = (f - a.idx) / span;
@@ -590,8 +623,13 @@ export async function analyzeRecordedShot(
       : { x: teeWx, y: teeWy });
 
   const flightTimeSec = Math.max(0, times[endIdx] - times[t0]);
-  const estCarryMeters =
-    flightTimeSec >= 0.6 ? Math.round(36 * Math.pow(flightTimeSec, 1.15)) : null;
+  let estCarryMeters: number | null =
+    flightTimeSec >= 0.5 ? Math.round(36 * Math.pow(flightTimeSec, 1.15)) : null;
+  const yHorizon = 0.33;
+  if (estCarryMeters && landingPt.y > yHorizon + 0.02 && landingPt.y < teeWy - 0.05) {
+    const dPersp = (0.52 * 9.5) / Math.max(0.02, landingPt.y - yHorizon);
+    estCarryMeters = Math.round(0.55 * estCarryMeters + 0.45 * Math.min(260, dPersp));
+  }
 
   await seekVideo(video, 0);
   onProgress(100, 'Ready');
@@ -601,12 +639,12 @@ export async function analyzeRecordedShot(
     endTimeSec: times[endIdx],
     flightTimeSec,
     estCarryMeters,
-    trackedCount: tracked.length,
+    trackedCount: carryTracked.length,
     frameTimes: times,
     cumDxNorm,
     cumDyNorm,
     curveWorldPoints,
-    trackedWorldBoxes: tracked.map((o) => ({
+    trackedWorldBoxes: carryTracked.map((o) => ({
       timeSec: times[o.idx],
       wx: o.wx,
       wy: o.wy,

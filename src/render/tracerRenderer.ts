@@ -162,6 +162,23 @@ export function renderAnalyzedShot(
     }
     ctx.restore();
   }
+
+  // 3. First-Bounce landing reticle
+  if (currentTimeSec >= analysis.endTimeSec && analysis.curveWorldPoints.length >= 2) {
+    const lastPt = analysis.curveWorldPoints[analysis.curveWorldPoints.length - 1];
+    const bp = normToCanvas({ x: lastPt.wx + pan.dx, y: lastPt.wy + pan.dy }, rect);
+    ctx.save();
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(bp.x, bp.y, 10, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = '#38bdf8';
+    ctx.textAlign = 'center';
+    ctx.fillText('1ST BOUNCE', bp.x, bp.y + 22);
+    ctx.restore();
+  }
 }
 
 export function renderShotTracer(

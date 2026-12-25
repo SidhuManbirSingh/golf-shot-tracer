@@ -141,4 +141,19 @@ describe('shotAnalyzer helpers', () => {
     expect(th[8 * w + 8]).toBe(0);
     expect(th[14 * w + 20]).toBe(200);
   });
+
+  it('detects dark ball silhouettes against bright white overcast sky', () => {
+    const w = 32;
+    const h = 32;
+    const prev = new Uint8Array(w * h).fill(225);
+    const curr = new Uint8Array(w * h).fill(225);
+    const next = new Uint8Array(w * h).fill(225);
+
+    // Moving ball silhouette (darker than white sky) at (15, 10)
+    curr[10 * w + 15] = 175;
+
+    const th = computeStabilizedTopHat(prev, curr, next, w, h, 0, 0, 0, 0);
+    expect(th[10 * w + 15]).toBe(50);
+    expect(th[2 * w + 2]).toBe(0);
+  });
 });
