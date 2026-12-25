@@ -25,6 +25,7 @@ targets:
         excludes:
           - "project.yml"
           - "README.md"
+          - "MiniSwiftPreview.swift"
           - "build/**"
           - "*.xcodeproj/**"
       - path: ../public/models/model_manifest.json
