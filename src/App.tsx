@@ -11,6 +11,11 @@ import type {
 } from './cv/types.ts';
 import { startRearCamera, type CameraSession } from './input/cameraSource.ts';
 import { loadVideoFile, type VideoFileSession } from './input/videoFileSource.ts';
+import {
+  checkLocalBackend,
+  traceWithLocalBackend,
+  type LocalBackendStatus,
+} from './ml/localBackendClient.ts';
 import { MlDetectorClient } from './ml/mlDetectorClient.ts';
 import {
   canvasToNorm,
@@ -65,6 +70,12 @@ export function App() {
   const [analysisResult, setAnalysisResult] = useState<ShotAnalysisResult | null>(null);
   const anchorsRef = useRef<ManualAnchors>({ impact: null, apex: null, landing: null });
   const manualCurveRef = useRef<TrajectoryCurve | null>(null);
+  const uploadedFileRef = useRef<File | null>(null);
+  const backendVideoUrlRef = useRef<string | null>(null);
+  const [localBackend, setLocalBackend] = useState<LocalBackendStatus>({
+    available: false,
+    provider: null,
+  });
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoTime, setVideoTime] = useState(0);
@@ -79,6 +90,7 @@ export function App() {
     const client = new MlDetectorClient();
     mlClientRef.current = client;
     client.loadFromUrl(new URL('./models/golfball.onnx', document.baseURI).href);
+    void checkLocalBackend().then(setLocalBackend);
     return () => {
       client.dispose();
     };
@@ -104,6 +116,8 @@ export function App() {
     setAnalysisResult(null);
     anchorsRef.current = { impact: null, apex: null, landing: null };
     manualCurveRef.current = null;
+    uploadedFileRef.current = null;
+    backendVideoUrlRef.current = null;
     setShowTeeHint(true);
 
     videoFileRef.current?.dispose();
@@ -137,32 +151,51 @@ export function App() {
     };
   }, [activateCamera]);
 
-  const runShotAnalysis = useCallback(async (video: HTMLVideoElement) => {
-    setAnalysisProgress({ pct: 2, label: 'Reading swing frames...' });
-    setNotice(null);
-    analysisRef.current = null;
-    setAnalysisResult(null);
+  const runShotAnalysis = useCallback(
+    async (video: HTMLVideoElement) => {
+      setAnalysisProgress({ pct: 8, label: 'Reading swing frames...' });
+      setNotice(null);
+      analysisRef.current = null;
+      backendVideoUrlRef.current = null;
+      setAnalysisResult(null);
 
-    try {
-      const res = await analyzeRecordedShot(
-        video,
-        mlClientRef.current,
-        configRef.current,
-        anchorsRef.current,
-        (pct, label) => setAnalysisProgress({ pct, label })
-      );
-      analysisRef.current = res;
-      setAnalysisResult(res);
-      setAnalysisProgress(null);
-      video.playbackRate = 1;
-      setPlaybackRate(1);
-      await video.play();
-      setIsPlaying(true);
-    } catch (err) {
-      setAnalysisProgress(null);
-      setNotice(err instanceof Error ? err.message : 'Shot analysis failed.');
-    }
-  }, []);
+      try {
+        let res: ShotAnalysisResult;
+        if (localBackend.available && uploadedFileRef.current) {
+          setAnalysisProgress({
+            pct: 35,
+            label: `Tracing on local ${localBackend.provider === 'DmlExecutionProvider' ? 'GPU' : 'engine'}...`,
+          });
+          const backendRes = await traceWithLocalBackend(
+            uploadedFileRef.current,
+            anchorsRef.current,
+            configRef.current
+          );
+          res = backendRes.analysis;
+          backendVideoUrlRef.current = backendRes.tracedVideoUrl;
+        } else {
+          res = await analyzeRecordedShot(
+            video,
+            mlClientRef.current,
+            configRef.current,
+            anchorsRef.current,
+            (pct, label) => setAnalysisProgress({ pct, label })
+          );
+        }
+        analysisRef.current = res;
+        setAnalysisResult(res);
+        setAnalysisProgress(null);
+        video.playbackRate = 1;
+        setPlaybackRate(1);
+        await video.play();
+        setIsPlaying(true);
+      } catch (err) {
+        setAnalysisProgress(null);
+        setNotice(err instanceof Error ? err.message : 'Shot analysis failed.');
+      }
+    },
+    [localBackend]
+  );
 
   const loadAndAnalyzeFile = useCallback(
     async (file: File) => {
@@ -176,6 +209,8 @@ export function App() {
       setShowTeeHint(false);
       anchorsRef.current = { impact: null, apex: null, landing: null };
       manualCurveRef.current = null;
+      uploadedFileRef.current = file;
+      backendVideoUrlRef.current = null;
 
       try {
         const session = await loadVideoFile(video, file);
@@ -281,15 +316,27 @@ export function App() {
     setExportProgress(1);
     setNotice(null);
     try {
-      const { blob, filename } = await exportTracedVideo(
-        video,
-        analysisRef.current,
-        manualCurveRef.current,
-        anchorsRef.current,
-        configRef.current.tracerColor,
-        configRef.current.tracerStyle,
-        (pct) => setExportProgress(pct)
-      );
+      let blob: Blob;
+      let filename = 'golf-shot-traced.mp4';
+      if (backendVideoUrlRef.current) {
+        setExportProgress(50);
+        const resp = await fetch(backendVideoUrlRef.current);
+        if (!resp.ok) throw new Error('Failed to fetch traced MP4 from local engine.');
+        blob = await resp.blob();
+        setExportProgress(100);
+      } else {
+        const exported = await exportTracedVideo(
+          video,
+          analysisRef.current,
+          manualCurveRef.current,
+          anchorsRef.current,
+          configRef.current.tracerColor,
+          configRef.current.tracerStyle,
+          (pct) => setExportProgress(pct)
+        );
+        blob = exported.blob;
+        filename = exported.filename;
+      }
 
       const file = new File([blob], filename, { type: blob.type });
       if (
@@ -538,6 +585,13 @@ export function App() {
         }}
         notice={notice}
         onDismissNotice={() => setNotice(null)}
+        localEngineLabel={
+          localBackend.available
+            ? localBackend.provider === 'DmlExecutionProvider'
+              ? 'Offline GPU'
+              : 'Offline CPU'
+            : null
+        }
       />
     </main>
   );
