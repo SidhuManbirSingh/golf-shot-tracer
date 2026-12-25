@@ -1,0 +1,8 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+opencv-python>=4.10.0
+numpy>=1.26.0
+scipy>=1.13.0
+onnxruntime-directml>=1.19.0
+imageio-ffmpeg>=0.5.1
