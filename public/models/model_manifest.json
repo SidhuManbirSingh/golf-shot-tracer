@@ -1,0 +1,23 @@
+{
+  "version": "1.0.0",
+  "name": "yolo26n_golfball",
+  "activeOnnx": "golfball.onnx",
+  "activeCoreML": "GolfBallDetector.mlmodelc",
+  "inputSize": 640,
+  "outputFormat": "auto",
+  "description": "Transfer-learned YOLO26n (50 epochs on anna-gaming/golfball v1, mAP50=98.7%). Replace the model file and bump version to hot-swap.",
+  "models": [
+    {
+      "version": "1.0.0",
+      "onnx": "golfball.onnx",
+      "coreml": "GolfBallDetector.mlmodelc",
+      "date": "2026-12-25",
+      "metrics": {
+        "precision": 0.973,
+        "recall": 0.973,
+        "map50": 0.987,
+        "map50_95": 0.739
+      }
+    }
+  ]
+}
