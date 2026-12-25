@@ -343,12 +343,13 @@ export async function analyzeRecordedShot(
   mlCanvas.height = mlH;
   const mlCtx = mlCanvas.getContext('2d', { willReadFrequently: true })!;
 
-  // Elastic sampling timestamps: 60fps across swing/launch (0.4s..3.6s), 28fps elsewhere
+  // Sample at 30fps (~130 frames for 4.3s) so every frame is distinct on 30fps & 60fps videos
+  // (avoiding duplicate adjacent frames that zero out 3-frame temporal top-hat)
   const times: number[] = [];
   let cursor = 0;
   while (cursor < duration - 0.015 && times.length < 440) {
     times.push(cursor);
-    cursor += cursor >= 0.4 && cursor <= 3.6 ? 1 / 60 : 1 / 28;
+    cursor += 1 / 30;
   }
   const frameCount = times.length;
   const lums: Uint8Array[] = [];
@@ -551,20 +552,17 @@ export async function analyzeRecordedShot(
     }
   }
 
-  // Flight follow (step at ~30fps through apex & 1st bounce)
+  // Flight follow through apex & 1st bounce
   let missed = 0;
   if (tracked.length >= 2) {
     const startFollow = tracked[tracked.length - 1].idx + 1;
     for (let i = startFollow; i < frameCount; i++) {
       if (times[i] - times[t0] > 4.6) break;
-      // In the 60fps window, step every 2nd frame once past launch to keep analysis snappy
-      if (times[i] <= 3.6 && (i - startFollow) % 2 === 1) continue;
 
-      const stepScale = times[i] <= 3.6 ? 2 : 1;
-      vx *= Math.pow(0.985, stepScale);
-      vy = vy * Math.pow(0.985, stepScale) + gravity * stepScale;
-      const predWx = curWx + vx * stepScale;
-      const predWy = curWy + vy * stepScale;
+      vx *= 0.985;
+      vy = vy * 0.985 + gravity;
+      const predWx = curWx + vx;
+      const predWy = curWy + vy;
       const px = predWx + cumDxNorm[i];
       const py = predWy + cumDyNorm[i];
       if (py > teeWy - 0.05) break;
@@ -586,8 +584,8 @@ export async function analyzeRecordedShot(
               5 * Math.hypot(a.wx - predWx, a.wy - predWy))
         );
         const best = near[0];
-        vx = 0.6 * vx + (0.4 * (best.wx - curWx)) / stepScale;
-        vy = 0.6 * vy + (0.4 * (best.wy - curWy)) / stepScale;
+        vx = 0.6 * vx + 0.4 * (best.wx - curWx);
+        vy = 0.6 * vy + 0.4 * (best.wy - curWy);
         curWx = best.wx;
         curWy = best.wy;
         tracked.push({ idx: i, wx: curWx, wy: curWy, source: best.source });
