@@ -1,0 +1,562 @@
+import AVFoundation
+import CoreGraphics
+import CoreML
+import Foundation
+import Vision
+
+enum TrackSource: String, Codable {
+    case tee
+    case coreml
+    case tophat
+}
+
+struct TrackedPoint: Codable, Identifiable {
+    var id: Int { frameIndex }
+    let frameIndex: Int
+    let timeSec: Double
+    let worldX: Double
+    let worldY: Double
+    let source: TrackSource
+}
+
+struct ShotAnalysis: Codable {
+    let impactFrame: Int
+    let carryEndFrame: Int
+    let endFrame: Int
+    let totalFrames: Int
+    let fps: Double
+    let flightTimeSec: Double
+    let estCarryMeters: Int?
+    let modelVersion: String
+    let offsets: [CGPoint]
+    let detections: [TrackedPoint]
+    let curveWorldPoints: [CGPoint]
+    let curveTimes: [Double]
+    let bounceWorldPoint: CGPoint
+}
+
+/// Complete on-device iPhone shot analyzer matching the offline GPU Python pipeline.
+/// Scans ALL the way through the last frame of the video while computing 1st-bounce carry separately.
+final class ShotAnalyzer {
+    private let vnModel: VNCoreMLModel?
+    private let modelVersion: String
+
+    init(mlModel: MLModel?, modelVersion: String) {
+        self.modelVersion = modelVersion
+        if let m = mlModel {
+            self.vnModel = try? VNCoreMLModel(for: m)
+        } else {
+            self.vnModel = nil
+        }
+    }
+
+    func analyze(
+        videoURL: URL,
+        teeAnchorNorm: CGPoint? = nil,
+        landingAnchorNorm: CGPoint? = nil,
+        progress: @escaping (Double, String) -> Void
+    ) async throws -> ShotAnalysis {
+        progress(0.05, "Decoding video frames...")
+        let (frames, fps) = try decodeFrames(from: videoURL)
+        let n = frames.count
+        guard n >= 10 else {
+            throw NSError(domain: "ShotAnalyzer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Video is too short (fewer than 10 frames)."])
+        }
+        let durationSec = Double(n) / fps
+        guard durationSec <= 16.5 else {
+            throw NSError(domain: "ShotAnalyzer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Please trim video to 15 seconds or less."])
+        }
+
+        let w = frames[0].width
+        let h = frames[0].height
+        let grayFrames = frames.map { makeLumaBuffer(from: $0, maxWidth: 340) }
+        let gw = grayFrames[0].width
+        let gh = grayFrames[0].height
+
+        progress(0.20, "Stabilizing camera motion...")
+        let offsets = CameraStabilizer.computeOffsets(frames: frames)
+
+        let isBrightSky = meanSkyLuma(grayFrames[0]) >= 160.0
+        let minDiff: Float = isBrightSky ? 7.0 : 11.0
+        let minLum: Float = isBrightSky ? 90.0 : 120.0
+
+        progress(0.35, "Locating ball on tee...")
+        let (teeWorld, t0) = findTeeAndImpact(
+            frames: frames,
+            grays: grayFrames,
+            offsets: offsets,
+            teeAnchorNorm: teeAnchorNorm
+        )
+
+        progress(0.45, "Tracking ball to final frame...")
+        var detections: [TrackedPoint] = [
+            TrackedPoint(
+                frameIndex: t0,
+                timeSec: Double(t0) / fps,
+                worldX: Double(teeWorld.x),
+                worldY: Double(teeWorld.y),
+                source: .tee
+            )
+        ]
+
+        var curW = teeWorld
+        var vx: CGFloat = 0
+        var vy: CGFloat = 0
+        let gravity: CGFloat = 0.0015
+        var prevR: CGFloat = 0
+
+        // Stage 1: Launch window (first 0.45s, blocks golfer on the left)
+        for t in (t0 + 1)..<n {
+            let dtSec = Double(t - t0) / fps
+            if dtSec > 0.45 { break }
+
+            let txCur = CameraStabilizer.toFrame(worldNorm: curW, offset: offsets[t])
+            let roi: CGRect
+            if detections.count == 1 {
+                roi = CGRect(
+                    x: max(0, txCur.x - 0.10),
+                    y: max(0, txCur.y - 0.28),
+                    width: 0.36,
+                    height: 0.26
+                ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            } else {
+                let predF = CameraStabilizer.toFrame(
+                    worldNorm: CGPoint(x: curW.x + vx, y: curW.y + vy + 0.5 * gravity),
+                    offset: offsets[t]
+                )
+                roi = makeRoi(cx: predF.x, cy: predF.y, rw: 0.26, rh: 0.22)
+            }
+
+            let cands = getCandidates(
+                frame: frames[t],
+                grays: grayFrames,
+                t: t,
+                offsets: offsets,
+                roiNorm: roi,
+                isBrightSky: isBrightSky,
+                minDiff: minDiff,
+                minLum: minLum,
+                allowStreak: dtSec <= 0.25
+            )
+
+            let valid = cands.compactMap { c -> (CGPoint, Float, TrackSource, CGFloat)? in
+                let cw = c.0
+                if cw.x < teeWorld.x - 0.06 || cw.y >= curW.y - 0.003 { return nil }
+                let rTee = hypot(cw.x - teeWorld.x, cw.y - teeWorld.y)
+                if rTee <= prevR + 0.006 { return nil }
+                let yoloBonus: CGFloat = (c.2 == .coreml) ? 0.4 : 0.0
+                if detections.count == 1 {
+                    if rTee < 0.02 || rTee > 0.28 { return nil }
+                    return (cw, c.1, c.2, CGFloat(c.1) + yoloBonus - 1.5 * rTee)
+                } else {
+                    let dist = hypot(cw.x - (curW.x + vx), cw.y - (curW.y + vy))
+                    if dist > 0.14 { return nil }
+                    return (cw, c.1, c.2, CGFloat(c.1) + yoloBonus + (1.0 - dist / 0.14))
+                }
+            }
+
+            if let best = valid.max(by: { $0.3 < $1.3 }) {
+                let df = CGFloat(max(1, t - detections.last!.frameIndex))
+                vx = (best.0.x - curW.x) / df
+                vy = (best.0.y - curW.y) / df
+                curW = best.0
+                prevR = hypot(curW.x - teeWorld.x, curW.y - teeWorld.y)
+                detections.append(
+                    TrackedPoint(
+                        frameIndex: t,
+                        timeSec: Double(t) / fps,
+                        worldX: Double(curW.x),
+                        worldY: Double(curW.y),
+                        source: best.2
+                    )
+                )
+            }
+        }
+
+        // Stage 2: Follow ALL THE WAY through the last frame of the video (never break early on miss/bounce)
+        var missed = 0
+        if detections.count >= 2 {
+            let startFollow = detections.last!.frameIndex + 1
+            for t in startFollow..<n {
+                vx *= 0.985
+                vy = vy * 0.985 + gravity
+                let predW = CGPoint(x: curW.x + vx, y: curW.y + vy)
+                let predF = CameraStabilizer.toFrame(worldNorm: predW, offset: offsets[t])
+
+                let searchX = max(0.08, min(0.92, predF.x))
+                let searchY = max(0.08, min(0.92, predF.y))
+                let boxSize: CGFloat = missed < 3 ? 0.25 : (missed < 10 ? 0.35 : 0.45)
+                let roi = makeRoi(cx: searchX, cy: searchY, rw: boxSize, rh: boxSize * CGFloat(w) / CGFloat(max(1, h)))
+
+                let cands = getCandidates(
+                    frame: frames[t],
+                    grays: grayFrames,
+                    t: t,
+                    offsets: offsets,
+                    roiNorm: roi,
+                    isBrightSky: isBrightSky,
+                    minDiff: minDiff,
+                    minLum: minLum,
+                    allowStreak: false
+                )
+
+                let gate: CGFloat = 0.08 + CGFloat(min(missed, 16)) * 0.015
+                let near = cands.compactMap { c -> (CGPoint, Float, TrackSource, CGFloat)? in
+                    let dist = hypot(c.0.x - predW.x, c.0.y - predW.y)
+                    if c.0.y >= teeWorld.y - 0.02 || dist > gate { return nil }
+                    let weight: CGFloat = c.2 == .coreml ? 1.0 : 0.45
+                    return (c.0, c.1, c.2, weight * CGFloat(c.1) - 5.0 * dist)
+                }
+
+                if let best = near.max(by: { $0.3 < $1.3 }) {
+                    let alpha: CGFloat = 0.55
+                    vx = (1 - alpha) * vx + alpha * (best.0.x - curW.x)
+                    vy = (1 - alpha) * vy + alpha * (best.0.y - curW.y)
+                    curW = best.0
+                    detections.append(
+                        TrackedPoint(
+                            frameIndex: t,
+                            timeSec: Double(t) / fps,
+                            worldX: Double(curW.x),
+                            worldY: Double(curW.y),
+                            source: best.2
+                        )
+                    )
+                    missed = 0
+                } else {
+                    missed += 1
+                    if missed <= 12 {
+                        curW = predW
+                    }
+                }
+
+                if t % 8 == 0 {
+                    let pct = 0.45 + 0.45 * Double(t - startFollow) / Double(max(1, n - startFollow))
+                    progress(pct, "Tracking frame \(t)/\(n)...")
+                }
+            }
+        }
+
+        // Optional manual landing anchor override
+        if let landing = landingAnchorNorm {
+            let lIdx = detections.last?.frameIndex ?? min(n - 1, t0 + Int(fps * 1.1))
+            let lW = CameraStabilizer.toWorld(frameNorm: landing, offset: offsets[min(n - 1, lIdx)])
+            detections.append(
+                TrackedPoint(frameIndex: lIdx, timeSec: Double(lIdx) / fps, worldX: Double(lW.x), worldY: Double(lW.y), source: .tee)
+            )
+        }
+
+        // Separate 1st-bounce detection so carry distance stays accurate while keeping ALL late frames
+        var bounceIdx = max(0, detections.count - 1)
+        if detections.count >= 5 {
+            var apexI = 0
+            for k in 1..<detections.count where detections[k].worldY < detections[apexI].worldY {
+                apexI = k
+            }
+            for k in max(apexI + 2, 3)..<(detections.count - 1) {
+                let dyPrev = detections[k].worldY - detections[k - 1].worldY
+                let dyNext = detections[k + 1].worldY - detections[k].worldY
+                if dyPrev > 0.001 && dyNext <= 0.0003 {
+                    bounceIdx = k
+                    break
+                }
+            }
+        }
+
+        let carryEndFrame = detections[bounceIdx].frameIndex
+        let endFrame = detections.last?.frameIndex ?? carryEndFrame
+        let flightTimeSec = max(0.0, Double(carryEndFrame - t0) / fps)
+        let estCarryMeters: Int? = detections.count >= 4
+            ? min(320, max(10, Int((41.5 * pow(flightTimeSec, 1.25)).rounded())))
+            : nil
+
+        // Build smooth per-frame curve from t0..endFrame
+        let (curvePts, curveTimes) = buildSmoothedCurve(detections: detections, t0: t0, endFrame: endFrame, fps: fps)
+        let bouncePt = CGPoint(x: detections[bounceIdx].worldX, y: detections[bounceIdx].worldY)
+
+        progress(1.0, "Done")
+        _ = (gw, gh)
+        return ShotAnalysis(
+            impactFrame: t0,
+            carryEndFrame: carryEndFrame,
+            endFrame: endFrame,
+            totalFrames: n,
+            fps: fps,
+            flightTimeSec: flightTimeSec,
+            estCarryMeters: estCarryMeters,
+            modelVersion: modelVersion,
+            offsets: offsets,
+            detections: detections,
+            curveWorldPoints: curvePts,
+            curveTimes: curveTimes,
+            bounceWorldPoint: bouncePt
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func decodeFrames(from url: URL) throws -> ([CGImage], Double) {
+        let asset = AVAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .video).first else {
+            throw NSError(domain: "ShotAnalyzer", code: 3, userInfo: [NSLocalizedDescriptionKey: "No video track found."])
+        }
+        let fps = Double(max(1.0, track.nominalFrameRate))
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        reader.add(output)
+        reader.startReading()
+
+        let ciContext = CIContext()
+        var images: [CGImage] = []
+        while let sample = output.copyNextSampleBuffer(),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
+            let ciImg = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: track.preferredTransform)
+            let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
+            if let cg = ciContext.createCGImage(norm, from: norm.extent) {
+                images.append(cg)
+            }
+        }
+        return (images, fps)
+    }
+
+    private struct LumaBuffer {
+        let width: Int
+        let height: Int
+        let data: [UInt8]
+    }
+
+    private func makeLumaBuffer(from image: CGImage, maxWidth: Int) -> LumaBuffer {
+        let scale = min(1.0, Double(maxWidth) / Double(max(1, image.width)))
+        let w = max(32, Int(Double(image.width) * scale))
+        let h = max(32, Int(Double(image.height) * scale))
+        var pixels = [UInt8](repeating: 0, count: w * h)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        if let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: colorSpace, bitmapInfo: 0) {
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return LumaBuffer(width: w, height: h, data: pixels)
+    }
+
+    private func meanSkyLuma(_ gray: LumaBuffer) -> Double {
+        let y1 = Int(Double(gray.height) * 0.05)
+        let y2 = Int(Double(gray.height) * 0.35)
+        var sum = 0
+        var count = 0
+        for y in y1..<y2 {
+            let row = y * gray.width
+            for x in stride(from: 0, to: gray.width, by: 4) {
+                sum += Int(gray.data[row + x])
+                count += 1
+            }
+        }
+        return count > 0 ? Double(sum) / Double(count) : 100.0
+    }
+
+    private func patchMax(_ gray: LumaBuffer, normPt: CGPoint, radius: Int = 4) -> Float {
+        let cx = Int((normPt.x * CGFloat(gray.width)).rounded())
+        let cy = Int((normPt.y * CGFloat(gray.height)).rounded())
+        var mx: UInt8 = 0
+        for y in max(0, cy - radius)...min(gray.height - 1, cy + radius) {
+            let row = y * gray.width
+            for x in max(0, cx - radius)...min(gray.width - 1, cx + radius) {
+                if gray.data[row + x] > mx { mx = gray.data[row + x] }
+            }
+        }
+        return Float(mx)
+    }
+
+    private func findImpactFrame(grays: [LumaBuffer], offsets: [CGPoint], worldPt: CGPoint) -> (Int, Float) {
+        let n = grays.count
+        var early: [Float] = []
+        for t in stride(from: 1, to: min(14, n), by: 2) {
+            early.append(patchMax(grays[t], normPt: CameraStabilizer.toFrame(worldNorm: worldPt, offset: offsets[t])))
+        }
+        var late: [Float] = []
+        for t in stride(from: max(Int(Double(n) * 0.80), n - 20), to: n - 1, by: 2) {
+            late.append(patchMax(grays[t], normPt: CameraStabilizer.toFrame(worldNorm: worldPt, offset: offsets[t])))
+        }
+        let earlyMed = early.sorted()[early.count / 2]
+        let lateMed = late.isEmpty ? earlyMed : late.sorted()[late.count / 2]
+        let drop = earlyMed - lateMed
+        let thresh = earlyMed - max(12.0, drop * 0.45)
+
+        var t0 = 4
+        var goneStreak = 0
+        for t in 4..<(n - 8) {
+            let val = patchMax(grays[t], normPt: CameraStabilizer.toFrame(worldNorm: worldPt, offset: offsets[t]))
+            if val >= thresh {
+                t0 = t
+                goneStreak = 0
+            } else {
+                goneStreak += 1
+                if goneStreak >= 8 && t0 >= 8 { break }
+            }
+        }
+        return (t0, drop)
+    }
+
+    private func findTeeAndImpact(
+        frames: [CGImage],
+        grays: [LumaBuffer],
+        offsets: [CGPoint],
+        teeAnchorNorm: CGPoint?
+    ) -> (CGPoint, Int) {
+        if let anchor = teeAnchorNorm {
+            let wPt = CameraStabilizer.toWorld(frameNorm: anchor, offset: offsets[0])
+            let (t0, _) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
+            return (wPt, t0)
+        }
+
+        let probes = [0, 4, 8, 12, 20, 30].filter { $0 < frames.count }
+        var bestScore: Float = -1
+        var bestWorld = CGPoint(x: 0.5, y: 0.78)
+        var bestT0 = max(2, min(frames.count - 10, Int(Double(frames.count) * 0.35)))
+
+        for t in probes {
+            let dets = runCoreML(on: frames[t], roiNorm: CGRect(x: 0.15, y: 0.50, width: 0.70, height: 0.44), minConf: 0.15)
+            for (pt, conf, _) in dets {
+                let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[t])
+                let (t0, drop) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
+                let score = drop + conf * 35.0
+                if drop >= 14.0 && score > bestScore {
+                    bestScore = score
+                    bestWorld = wPt
+                    bestT0 = t0
+                }
+            }
+        }
+        return (bestWorld, bestT0)
+    }
+
+    private func runCoreML(on image: CGImage, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
+        guard let vnModel else { return [] }
+        let req = VNCoreMLRequest(model: vnModel)
+        req.imageCropAndScaleOption = .scaleFit
+        // Convert top-left ROI to Vision bottom-left ROI
+        req.regionOfInterest = CGRect(
+            x: roiNorm.origin.x,
+            y: 1.0 - roiNorm.origin.y - roiNorm.height,
+            width: roiNorm.width,
+            height: roiNorm.height
+        )
+        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        do {
+            try handler.perform([req])
+            guard let results = req.results as? [VNRecognizedObjectObservation] else { return [] }
+            return results.compactMap { obs in
+                guard obs.confidence >= minConf else { return nil }
+                let box = obs.boundingBox
+                if max(box.width, box.height) > 0.12 { return nil }
+                return (CGPoint(x: box.midX, y: 1.0 - box.midY), obs.confidence, .coreml)
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private func getCandidates(
+        frame: CGImage,
+        grays: [LumaBuffer],
+        t: Int,
+        offsets: [CGPoint],
+        roiNorm: CGRect,
+        isBrightSky: Bool,
+        minDiff: Float,
+        minLum: Float,
+        allowStreak: Bool
+    ) -> [(CGPoint, Float, TrackSource)] {
+        var out: [(CGPoint, Float, TrackSource)] = []
+
+        // 1) CoreML ROI detections
+        for (pt, conf, src) in runCoreML(on: frame, roiNorm: roiNorm, minConf: 0.04) {
+            let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[t])
+            out.append((wPt, conf, src))
+        }
+
+        // 2) Stabilized 3-frame temporal top-hat peak in ROI
+        if t > 0 && t < grays.count - 1 {
+            let gPrev = grays[t - 1]
+            let gCurr = grays[t]
+            let gNext = grays[t + 1]
+            let x1 = max(0, Int(roiNorm.minX * CGFloat(gCurr.width)))
+            let y1 = max(0, Int(roiNorm.minY * CGFloat(gCurr.height)))
+            let x2 = min(gCurr.width - 1, Int(roiNorm.maxX * CGFloat(gCurr.width)))
+            let y2 = min(gCurr.height - 1, Int(roiNorm.maxY * CGFloat(gCurr.height)))
+
+            var bestDiff: Float = 0
+            var bestX = x1
+            var bestY = y1
+            let dxPrev = Int(((offsets[t].x - offsets[t - 1].x) * CGFloat(gCurr.width)).rounded())
+            let dyPrev = Int(((offsets[t].y - offsets[t - 1].y) * CGFloat(gCurr.height)).rounded())
+            let dxNext = Int(((offsets[t].x - offsets[t + 1].x) * CGFloat(gCurr.width)).rounded())
+            let dyNext = Int(((offsets[t].y - offsets[t + 1].y) * CGFloat(gCurr.height)).rounded())
+
+            for y in y1...y2 {
+                let py = max(0, min(gCurr.height - 1, y - dyPrev))
+                let ny = max(0, min(gCurr.height - 1, y - dyNext))
+                for x in x1...x2 {
+                    let px = max(0, min(gCurr.width - 1, x - dxPrev))
+                    let nx = max(0, min(gCurr.width - 1, x - dxNext))
+                    let cVal = Float(gCurr.data[y * gCurr.width + x])
+                    let pVal = Float(gPrev.data[py * gPrev.width + px])
+                    let nVal = Float(gNext.data[ny * gNext.width + nx])
+                    let diff = isBrightSky ? (min(pVal, nVal) - cVal) : (cVal - max(pVal, nVal))
+                    if diff >= minDiff && (isBrightSky || cVal >= minLum) && diff > bestDiff {
+                        bestDiff = diff
+                        bestX = x
+                        bestY = y
+                    }
+                }
+            }
+            if bestDiff >= minDiff {
+                let fPt = CGPoint(x: CGFloat(bestX) / CGFloat(gCurr.width), y: CGFloat(bestY) / CGFloat(gCurr.height))
+                let wPt = CameraStabilizer.toWorld(frameNorm: fPt, offset: offsets[t])
+                out.append((wPt, min(0.95, bestDiff / 80.0), .tophat))
+            }
+        }
+        _ = allowStreak
+        return out
+    }
+
+    private func makeRoi(cx: CGFloat, cy: CGFloat, rw: CGFloat, rh: CGFloat) -> CGRect {
+        let wC = min(1.0, rw)
+        let hC = min(1.0, rh)
+        let x = max(0.0, min(1.0 - wC, cx - wC * 0.5))
+        let y = max(0.0, min(1.0 - hC, cy - hC * 0.5))
+        return CGRect(x: x, y: y, width: wC, height: hC)
+    }
+
+    private func buildSmoothedCurve(detections: [TrackedPoint], t0: Int, endFrame: Int, fps: Double) -> ([CGPoint], [Double]) {
+        guard detections.count >= 2, endFrame > t0 else {
+            return (detections.map { CGPoint(x: $0.worldX, y: $0.worldY) }, detections.map { $0.timeSec })
+        }
+        let len = endFrame - t0 + 1
+        var wx = [Double](repeating: detections[0].worldX, count: len)
+        var wy = [Double](repeating: detections[0].worldY, count: len)
+
+        for k in 0..<(detections.count - 1) {
+            let a = detections[k]
+            let b = detections[k + 1]
+            let span = max(1, b.frameIndex - a.frameIndex)
+            for f in a.frameIndex...min(endFrame, b.frameIndex) {
+                let u = Double(f - a.frameIndex) / Double(span)
+                wx[f - t0] = a.worldX + (b.worldX - a.worldX) * u
+                wy[f - t0] = a.worldY + (b.worldY - a.worldY) * u
+            }
+        }
+        for _ in 0..<4 {
+            var nx = wx
+            var ny = wy
+            for j in 1..<(len - 1) {
+                nx[j] = 0.25 * wx[j - 1] + 0.5 * wx[j] + 0.25 * wx[j + 1]
+                ny[j] = 0.25 * wy[j - 1] + 0.5 * wy[j] + 0.25 * wy[j + 1]
+            }
+            wx = nx
+            wy = ny
+        }
+        let pts = (0..<len).map { CGPoint(x: wx[$0], y: wy[$0]) }
+        let ts = (0..<len).map { Double(t0 + $0) / fps }
+        return (pts, ts)
+    }
+}
