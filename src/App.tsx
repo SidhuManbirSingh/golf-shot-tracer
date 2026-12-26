@@ -31,7 +31,7 @@ const DEFAULT_CONFIG: TrackerConfig = {
   minBallLuminance: 150,
   processWidth: 340,
   mode: 'hybrid-ml',
-  tracerColor: '#f97316',
+  tracerColor: '#ff7a00',
   tracerStyle: 'both',
 };
 
@@ -49,14 +49,15 @@ export function App() {
   const recordTimerRef = useRef<number | null>(null);
   const recordStartRef = useRef<number>(0);
 
-  const [sourceKind, setSourceKind] = useState<InputSourceKind>('camera');
+  // Default to clean upload/dropzone state so desktop visitors never hit a camera error on load
+  const [sourceKind, setSourceKind] = useState<InputSourceKind>('idle');
+  const [isDragOver, setIsDragOver] = useState(false);
   const [config, setConfig] = useState<TrackerConfig>(DEFAULT_CONFIG);
   const configRef = useRef<TrackerConfig>(DEFAULT_CONFIG);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [anchorEditMode, setAnchorEditMode] = useState<AnchorEditMode>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [showTeeHint, setShowTeeHint] = useState(true);
 
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
@@ -76,6 +77,7 @@ export function App() {
     available: false,
     provider: null,
   });
+  const [modelVersion, setModelVersion] = useState<string>('1.0.0');
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [videoTime, setVideoTime] = useState(0);
@@ -91,8 +93,17 @@ export function App() {
     mlClientRef.current = client;
     client.loadFromUrl(new URL('./models/golfball.onnx', document.baseURI).href);
     void checkLocalBackend().then(setLocalBackend);
+    fetch(new URL('./models/model_manifest.json', document.baseURI).href)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((m: { version?: string } | null) => {
+        if (m?.version) setModelVersion(m.version);
+      })
+      .catch(() => {});
     return () => {
       client.dispose();
+      clearRecordingTimers();
+      cameraRef.current?.stop();
+      videoFileRef.current?.dispose();
     };
   }, []);
 
@@ -118,7 +129,6 @@ export function App() {
     manualCurveRef.current = null;
     uploadedFileRef.current = null;
     backendVideoUrlRef.current = null;
-    setShowTeeHint(true);
 
     videoFileRef.current?.dispose();
     videoFileRef.current = null;
@@ -134,22 +144,14 @@ export function App() {
       cameraRef.current = session;
       setSourceKind('camera');
     } catch (err) {
+      setSourceKind('idle');
       setNotice(
         err instanceof Error
           ? err.message
-          : 'Camera unavailable. You can upload a swing video (≤15s) to test.'
+          : 'Camera unavailable on this device. Pick or drop a swing video (≤15s) instead.'
       );
     }
   }, []);
-
-  useEffect(() => {
-    void activateCamera();
-    return () => {
-      clearRecordingTimers();
-      cameraRef.current?.stop();
-      videoFileRef.current?.dispose();
-    };
-  }, [activateCamera]);
 
   const runShotAnalysis = useCallback(
     async (video: HTMLVideoElement) => {
@@ -206,7 +208,6 @@ export function App() {
       cameraRef.current = null;
       videoFileRef.current?.dispose();
       setNotice(null);
-      setShowTeeHint(false);
       anchorsRef.current = { impact: null, apex: null, landing: null };
       manualCurveRef.current = null;
       uploadedFileRef.current = file;
@@ -218,7 +219,7 @@ export function App() {
         if (durErr) {
           session.dispose();
           setNotice(durErr);
-          void activateCamera();
+          setSourceKind('idle');
           return;
         }
         videoFileRef.current = session;
@@ -227,10 +228,11 @@ export function App() {
         setVideoTime(0);
         await runShotAnalysis(video);
       } catch (err) {
+        setSourceKind('idle');
         setNotice(err instanceof Error ? err.message : 'Could not open video file.');
       }
     },
-    [activateCamera, runShotAnalysis]
+    [runShotAnalysis]
   );
 
   const handleToggleRecord = () => {
@@ -245,11 +247,11 @@ export function App() {
 
     const stream = cameraRef.current?.stream;
     if (!stream) {
-      setNotice('Rear camera is not active.');
+      setNotice('Camera is not active.');
       return;
     }
     if (typeof MediaRecorder === 'undefined') {
-      setNotice('Video recording is not supported in this browser. Use Upload Video instead.');
+      setNotice('Video recording is not supported in this browser. Use Pick Video instead.');
       return;
     }
 
@@ -292,7 +294,6 @@ export function App() {
     recordStartRef.current = performance.now();
     setRecordingSec(0);
     setIsRecording(true);
-    setShowTeeHint(false);
     setNotice(null);
     recorder.start(250);
 
@@ -448,16 +449,9 @@ export function App() {
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (sourceKind === 'idle') return;
     const hit = getNormFromPointer(e);
     if (!hit || !hit.norm) return;
-
-    if (sourceKind === 'camera' && !isRecording && showTeeHint) {
-      if (hit.norm.y >= 0.42) {
-        anchorsRef.current.impact = hit.norm;
-        setShowTeeHint(false);
-      }
-      return;
-    }
 
     if (anchorEditMode) {
       anchorsRef.current[anchorEditMode] = hit.norm;
@@ -532,68 +526,143 @@ export function App() {
     }
   };
 
+  const localEngineLabel = localBackend.available
+    ? localBackend.provider === 'DmlExecutionProvider'
+      ? 'Offline GPU'
+      : 'Offline CPU'
+    : null;
+
   return (
-    <main className="stage">
-      <video ref={videoRef} className="video-layer" playsInline muted autoPlay />
-      <canvas
-        ref={canvasRef}
-        className="canvas-layer"
-        onPointerDown={handleCanvasPointerDown}
-        onPointerMove={handleCanvasPointerMove}
-        onPointerUp={handleCanvasPointerUp}
-      />
+    <div className="web-shell">
+      <main className="app-frame">
+        {/* Bold Editorial Header */}
+        <header className="brand-header">
+          <h1 className="brand-title">GOLF SHOT</h1>
+          <div className="brand-row">
+            <span className="brand-title">TRACER</span>
+            <button
+              type="button"
+              className="version-pill"
+              onClick={() => setSettingsOpen(true)}
+            >
+              v{modelVersion}
+            </button>
+            <span className={`engine-tag ${localBackend.available ? 'gpu' : ''}`}>
+              {localEngineLabel ?? 'Web ONNX'}
+            </span>
+          </div>
+        </header>
 
-      {sourceKind === 'video' && !analysisProgress && (
-        <VideoControls
-          isPlaying={isPlaying}
-          currentTime={videoTime}
-          duration={videoDuration}
-          playbackRate={playbackRate}
-          onTogglePlay={() => void handleTogglePlay()}
-          onStepFrame={handleStepFrame}
-          onSeek={handleSeek}
-          onCycleSpeed={handleCycleSpeed}
+        {/* Outlined Video / Canvas Stage */}
+        <section
+          className={`viewport-card ${isDragOver ? 'drag-over' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragOver(true);
+          }}
+          onDragLeave={() => setIsDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragOver(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file && file.type.startsWith('video/')) {
+              void loadAndAnalyzeFile(file);
+            }
+          }}
+        >
+          <video ref={videoRef} className="video-layer" playsInline muted autoPlay />
+          <canvas
+            ref={canvasRef}
+            className="canvas-layer"
+            onPointerDown={handleCanvasPointerDown}
+            onPointerMove={handleCanvasPointerMove}
+            onPointerUp={handleCanvasPointerUp}
+          />
+
+          {sourceKind === 'idle' && !analysisProgress && (
+            <label className="empty-dropzone">
+              <div className="empty-icon">⛳</div>
+              <strong>Drop or Pick a Golf Swing Video</strong>
+              <span>MP4 or MOV up to 15s · Runs offline on local GPU or directly in your browser</span>
+              <input
+                type="file"
+                accept="video/*"
+                hidden
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void loadAndAnalyzeFile(file);
+                  e.currentTarget.value = '';
+                }}
+              />
+            </label>
+          )}
+
+          {analysisProgress && (
+            <div className="viewport-overlay">
+              <div />
+              <div className="progress-card">
+                <div className="progress-head">
+                  <span>{analysisProgress.label}</span>
+                  <strong>{analysisProgress.pct}%</strong>
+                </div>
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.max(4, analysisProgress.pct)}%` }}
+                  />
+                </div>
+              </div>
+              <div />
+            </div>
+          )}
+        </section>
+
+        {sourceKind === 'video' && !analysisProgress && (
+          <VideoControls
+            isPlaying={isPlaying}
+            currentTime={videoTime}
+            duration={videoDuration}
+            playbackRate={playbackRate}
+            onTogglePlay={() => void handleTogglePlay()}
+            onStepFrame={handleStepFrame}
+            onSeek={handleSeek}
+            onCycleSpeed={handleCycleSpeed}
+          />
+        )}
+
+        <Hud
+          sourceKind={sourceKind}
+          onSelectCamera={() => void activateCamera()}
+          onUploadVideo={(f) => void loadAndAnalyzeFile(f)}
+          config={config}
+          onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+          isRecording={isRecording}
+          recordingSec={recordingSec}
+          onToggleRecord={handleToggleRecord}
+          analysisProgress={analysisProgress}
+          analysisResult={analysisResult}
+          onReanalyze={() => {
+            if (videoRef.current) void runShotAnalysis(videoRef.current);
+          }}
+          onSaveVideo={() => void handleSaveVideo()}
+          exportProgress={exportProgress}
+          settingsOpen={settingsOpen}
+          onToggleSettings={(open) =>
+            setSettingsOpen((prev) => (typeof open === 'boolean' ? open : !prev))
+          }
+          anchorEditMode={anchorEditMode}
+          onSetAnchorEditMode={setAnchorEditMode}
+          onClearAnchors={() => {
+            anchorsRef.current = { impact: null, apex: null, landing: null };
+            manualCurveRef.current = null;
+          }}
+          notice={notice}
+          onDismissNotice={() => setNotice(null)}
+          localEngineLabel={localEngineLabel}
+          modelVersion={modelVersion}
         />
-      )}
-
-      <Hud
-        sourceKind={sourceKind}
-        onSelectCamera={() => void activateCamera()}
-        onUploadVideo={(f) => void loadAndAnalyzeFile(f)}
-        config={config}
-        onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
-        isRecording={isRecording}
-        recordingSec={recordingSec}
-        onToggleRecord={handleToggleRecord}
-        analysisProgress={analysisProgress}
-        analysisResult={analysisResult}
-        onReanalyze={() => {
-          if (videoRef.current) void runShotAnalysis(videoRef.current);
-        }}
-        onSaveVideo={() => void handleSaveVideo()}
-        exportProgress={exportProgress}
-        showTeeHint={showTeeHint}
-        settingsOpen={settingsOpen}
-        onToggleSettings={(open) =>
-          setSettingsOpen((prev) => (typeof open === 'boolean' ? open : !prev))
-        }
-        anchorEditMode={anchorEditMode}
-        onSetAnchorEditMode={setAnchorEditMode}
-        onClearAnchors={() => {
-          anchorsRef.current = { impact: null, apex: null, landing: null };
-          manualCurveRef.current = null;
-        }}
-        notice={notice}
-        onDismissNotice={() => setNotice(null)}
-        localEngineLabel={
-          localBackend.available
-            ? localBackend.provider === 'DmlExecutionProvider'
-              ? 'Offline GPU'
-              : 'Offline CPU'
-            : null
-        }
-      />
-    </main>
+      </main>
+    </div>
   );
 }
 

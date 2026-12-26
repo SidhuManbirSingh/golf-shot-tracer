@@ -4,6 +4,7 @@ public/ort
 backend/.venv
 backend/outputs
 backend/__pycache__
+downloads
 .DS_Store
 *.local
 *.log
