@@ -214,13 +214,32 @@ final class AppStore: ObservableObject {
         prependShot(shot)
     }
 
+    func clearAllSessions() {
+        shots.removeAll()
+        currentShot = nil
+        selectedShareShotID = nil
+        replayTrigger += 1
+        showToast("All sessions cleared")
+    }
+
+    func deleteShot(_ shot: RecordedShot) {
+        shots.removeAll { $0.id == shot.id }
+        if currentShot?.id == shot.id {
+            currentShot = shots.first
+        }
+        if selectedShareShotID == shot.id {
+            selectedShareShotID = shots.first?.id
+        }
+    }
+
     func recordAnalyzedShot(from analysis: ShotAnalysis, videoURL: URL) {
         let shape = ShotShape(rawValue: analysis.shotShape) ?? .straight
-        let carry = analysis.estCarryMeters ?? 15
-        let total = analysis.estTotalMeters ?? (carry + 4)
-        let apex = analysis.estApexMeters ?? 8
-        let launch = analysis.launchAngleDeg ?? 12.0
-        let speed = analysis.ballSpeedKmh ?? 130
+        let hasValidTrack = analysis.estCarryMeters != nil && analysis.detections.count >= 4
+        let carry = analysis.estCarryMeters ?? 0
+        let total = analysis.estTotalMeters ?? carry
+        let apex = analysis.estApexMeters ?? 0
+        let launch = analysis.launchAngleDeg ?? 0.0
+        let speed = analysis.ballSpeedKmh ?? 0
         let hang = (analysis.flightTimeSec * 10).rounded() / 10
 
         let shot = RecordedShot(
@@ -238,7 +257,15 @@ final class AppStore: ObservableObject {
             trackedPoints: analysis.detections.count,
             videoURL: videoURL
         )
-        prependShot(shot)
+        shots.insert(shot, at: 0)
+        currentShot = shot
+        selectedShareShotID = shot.id
+        replayTrigger += 1
+        if hasValidTrack {
+            showToast("Shot #\(shot.shotNumber) · \(unit.formatDist(Double(carry)))\(unit.distUnit) carry (\(analysis.detections.count) pts)")
+        } else {
+            showToast("No ball arc detected (\(analysis.detections.count) pts) — load CoreML model in Pipeline")
+        }
     }
 
     func prependShot(_ shot: RecordedShot) {

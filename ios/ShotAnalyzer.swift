@@ -597,16 +597,77 @@ final class ShotAnalyzer {
             let handler = VNImageRequestHandler(data: jpegData, orientation: .up, options: [:])
             do {
                 try handler.perform([req])
-                guard let results = req.results as? [VNRecognizedObjectObservation] else { return [] }
-                return results.compactMap { obs in
-                    guard obs.confidence >= minConf else { return nil }
-                    let box = obs.boundingBox
-                    if max(box.width, box.height) > 0.12 { return nil }
-                    return (CGPoint(x: box.midX, y: 1.0 - box.midY), obs.confidence, .coreml)
+                if let results = req.results as? [VNRecognizedObjectObservation], !results.isEmpty {
+                    return results.compactMap { obs in
+                        guard obs.confidence >= minConf else { return nil }
+                        let box = obs.boundingBox
+                        if max(box.width, box.height) > 0.12 { return nil }
+                        return (CGPoint(x: box.midX, y: 1.0 - box.midY), obs.confidence, .coreml)
+                    }
                 }
+                // Fallback for raw YOLO [1, 5, 8400] MLMultiArray output (nms=False CoreML export)
+                if let featObs = req.results?.first as? VNCoreMLFeatureValueObservation,
+                   let arr = featObs.featureValue.multiArrayValue {
+                    return decodeRawYolo(arr, roiNorm: roiNorm, minConf: minConf)
+                }
+                return []
             } catch {
                 return []
             }
+        }
+    }
+
+    private func decodeRawYolo(_ arr: MLMultiArray, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
+        let shape = arr.shape.map { $0.intValue }
+        // Expect [1, 5, N] or [5, N] where channels are [cx, cy, w, h, conf] in 640x640 pixel space
+        guard shape.count >= 2 else { return [] }
+        let channels = shape.count == 3 ? shape[1] : shape[0]
+        let anchors = shape.count == 3 ? shape[2] : shape[1]
+        guard channels >= 5, anchors > 0 else { return [] }
+
+        let sC = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
+        let sA = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
+        let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+        let isFloat32 = arr.dataType == .float32
+
+        func val(_ c: Int, _ a: Int) -> Float {
+            if isFloat32 { return ptr[c * sC + a * sA] }
+            return arr[c * sC + a * sA].floatValue
+        }
+
+        var cands: [(CGRect, Float)] = []
+        for a in 0..<anchors {
+            let conf = val(4, a)
+            if conf < minConf { continue }
+            let cx = CGFloat(val(0, a)) / 640.0
+            let cy = CGFloat(val(1, a)) / 640.0
+            let bw = CGFloat(val(2, a)) / 640.0
+            let bh = CGFloat(val(3, a)) / 640.0
+            if max(bw, bh) > 0.16 || bw <= 0 || bh <= 0 { continue }
+            let rect = CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh)
+            cands.append((rect, conf))
+        }
+        guard !cands.isEmpty else { return [] }
+
+        // Greedy NMS (IoU threshold 0.45)
+        cands.sort { $0.1 > $1.1 }
+        var kept: [(CGRect, Float)] = []
+        for c in cands.prefix(64) {
+            let overlaps = kept.contains { k in
+                let inter = k.0.intersection(c.0)
+                if inter.isNull || inter.isEmpty { return false }
+                let ia = inter.width * inter.height
+                let ua = k.0.width * k.0.height + c.0.width * c.0.height - ia
+                return ua > 0 && (ia / ua) > 0.45
+            }
+            if !overlaps { kept.append(c) }
+        }
+
+        // Map ROI-relative coordinates back to full-frame normalized top-left coords
+        return kept.map { rect, conf in
+            let fx = roiNorm.origin.x + rect.midX * roiNorm.width
+            let fy = roiNorm.origin.y + rect.midY * roiNorm.height
+            return (CGPoint(x: fx, y: fy), conf, .coreml)
         }
     }
 

@@ -1,7 +1,9 @@
+import AVFoundation
 import SwiftUI
 
 struct SessionsTabView: View {
     @EnvironmentObject private var store: AppStore
+    @State private var showClearConfirm = false
 
     private var avgCarry: Int {
         guard !store.shots.isEmpty else { return 0 }
@@ -32,6 +34,21 @@ struct SessionsTabView: View {
                         .foregroundStyle(ObsidianTheme.textMuted)
                 }
                 Spacer()
+
+                if !store.shots.isEmpty {
+                    Button {
+                        showClearConfirm = true
+                    } label: {
+                        Label("Clear", systemImage: "trash")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.red.opacity(0.95))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .glassSoft(cornerRadius: 999)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Text(store.unit.badgeText)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(ObsidianTheme.textPrimary.opacity(0.85))
@@ -49,22 +66,57 @@ struct SessionsTabView: View {
             }
 
             // Scrollable Shot History List
-            ScrollView(showsIndicators: false) {
-                LazyVStack(spacing: 8) {
-                    ForEach(store.shots) { shot in
-                        Button {
-                            store.replayInTracer(shot)
-                        } label: {
-                            shotRow(shot)
-                        }
-                        .buttonStyle(.plain)
-                    }
+            if store.shots.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "figure.golf")
+                        .font(.system(size: 36, weight: .semibold))
+                        .foregroundStyle(ObsidianTheme.textMuted.opacity(0.6))
+                    Text("No sessions yet")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(ObsidianTheme.textPrimary.opacity(0.85))
+                    Text("Upload a swing video or tap Track Shot in Tracer.")
+                        .font(.caption)
+                        .foregroundStyle(ObsidianTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                    Spacer()
                 }
-                .padding(.bottom, 90)
+                .padding(.bottom, 80)
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 8) {
+                        ForEach(store.shots) { shot in
+                            Button {
+                                store.replayInTracer(shot)
+                            } label: {
+                                shotRow(shot)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    store.deleteShot(shot)
+                                } label: {
+                                    Label("Delete Shot", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 90)
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
+        .confirmationDialog(
+            "Clear all sessions?",
+            isPresented: $showClearConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All (\(store.shots.count))", role: .destructive) {
+                store.clearAllSessions()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
     private func bentoCard(title: String, value: String, accentHighlight: Bool) -> some View {
@@ -83,40 +135,67 @@ struct SessionsTabView: View {
 
     private func shotRow(_ shot: RecordedShot) -> some View {
         VStack(spacing: 8) {
-            HStack {
-                HStack(spacing: 8) {
-                    Text("Shot #\(shot.shotNumber)")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(ObsidianTheme.textPrimary)
-                    Text("\(shot.shape.rawValue) · \(store.unit.formatOffline(shot.curveX))")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(ObsidianTheme.textPrimary.opacity(0.9))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.10), in: Capsule())
+            HStack(alignment: .top, spacing: 10) {
+                // Only show video thumbnail when this shot came from an uploaded video
+                if let url = shot.videoURL {
+                    VideoThumbnailView(url: url)
+                        .frame(width: 64, height: 84)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                        .overlay(
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(6)
+                                .background(Color.black.opacity(0.55), in: Circle())
+                        )
                 }
-                Spacer()
-                Text(shot.timeLabel)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(ObsidianTheme.textMuted)
+
+                VStack(spacing: 8) {
+                    HStack {
+                        HStack(spacing: 8) {
+                            Text("Shot #\(shot.shotNumber)")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(ObsidianTheme.textPrimary)
+                            Text("\(shot.shape.rawValue) · \(store.unit.formatOffline(shot.curveX))")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ObsidianTheme.textPrimary.opacity(0.9))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.10), in: Capsule())
+                        }
+                        Spacer()
+                        Text(shot.timeLabel)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(ObsidianTheme.textMuted)
+                    }
+
+                    Divider().overlay(Color.white.opacity(0.10))
+
+                    HStack {
+                        metricCol(title: "Carry", value: shot.carryM > 0 ? "\(store.unit.formatDist(Double(shot.carryM)))" : "—", unit: shot.carryM > 0 ? store.unit.distUnit : "", color: store.accent.color)
+                        Spacer()
+                        metricCol(title: "Total", value: shot.totalM > 0 ? "\(store.unit.formatDist(Double(shot.totalM)))" : "—", unit: shot.totalM > 0 ? store.unit.distUnit : "", color: ObsidianTheme.textPrimary)
+                        Spacer()
+                        metricCol(title: "Apex", value: shot.apexM > 0 ? "\(store.unit.formatApex(Double(shot.apexM)))" : "—", unit: shot.apexM > 0 ? store.unit.apexUnit : "", color: ObsidianTheme.textPrimary)
+                    }
+                }
             }
 
-            Divider().overlay(Color.white.opacity(0.10))
-
             HStack {
-                metricCol(title: "Carry", value: "\(store.unit.formatDist(Double(shot.carryM)))", unit: store.unit.distUnit, color: store.accent.color)
+                Text("Launch \(shot.launchDeg > 0 ? String(format: "%.1f°", shot.launchDeg) : "—")")
                 Spacer()
-                metricCol(title: "Total", value: "\(store.unit.formatDist(Double(shot.totalM)))", unit: store.unit.distUnit, color: ObsidianTheme.textPrimary)
-                Spacer()
-                metricCol(title: "Apex", value: "\(store.unit.formatApex(Double(shot.apexM)))", unit: store.unit.apexUnit, color: ObsidianTheme.textPrimary)
-            }
-
-            HStack {
-                Text("Launch \(String(format: "%.1f", shot.launchDeg))°")
-                Spacer()
-                Text("Ball Spd \(store.unit.formatSpeed(Double(shot.speedKmh))) \(store.unit.speedUnit)")
+                Text("Ball Spd \(shot.speedKmh > 0 ? "\(store.unit.formatSpeed(Double(shot.speedKmh))) \(store.unit.speedUnit)" : "—")")
                 Spacer()
                 Text("Hang \(String(format: "%.1f", shot.hangSec))s")
+                if shot.videoURL != nil {
+                    Spacer()
+                    Text("\(shot.trackedPoints) pts")
+                        .foregroundStyle(store.accent.color)
+                }
             }
             .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundStyle(ObsidianTheme.textMuted)
@@ -134,10 +213,45 @@ struct SessionsTabView: View {
                 Text(value)
                     .font(.headline.bold().monospacedDigit())
                     .foregroundStyle(color)
-                Text(unit)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(ObsidianTheme.textMuted)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ObsidianTheme.textMuted)
+                }
             }
+        }
+    }
+}
+
+/// Async thumbnail preview rendered from an uploaded/traced video URL.
+struct VideoThumbnailView: View {
+    let url: URL
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.6)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "film")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        .task(id: url) {
+            let generated = await Task.detached(priority: .utility) { () -> UIImage? in
+                let asset = AVAsset(url: url)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 180, height: 240)
+                let time = CMTime(seconds: 0.4, preferredTimescale: 600)
+                guard let cg = try? gen.copyCGImage(at: time, actualTime: nil) else { return nil }
+                return UIImage(cgImage: cg)
+            }.value
+            self.image = generated
         }
     }
 }
