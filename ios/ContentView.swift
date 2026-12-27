@@ -28,6 +28,7 @@ struct ContentView: View {
     @State private var selectedItem: PhotosPickerItem?
     @State private var inputVideoURL: URL?
     @State private var tracedVideoURL: URL?
+    @State private var player: AVPlayer?
     @State private var analysis: ShotAnalysis?
     @State private var isAnalyzing = false
     @State private var progress: Double = 0
@@ -79,8 +80,8 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 20)
                         .fill(Color.black)
 
-                    if let url = tracedVideoURL ?? inputVideoURL {
-                        VideoPlayer(player: AVPlayer(url: url))
+                    if let player {
+                        VideoPlayer(player: player)
                             .clipShape(RoundedRectangle(cornerRadius: 20))
                     } else {
                         VStack(spacing: 10) {
@@ -257,30 +258,53 @@ struct ContentView: View {
         errorMessage = nil
         analysis = nil
         tracedVideoURL = nil
+        player?.pause()
+        player = nil
 
         do {
-            guard let movie = try await item.loadTransferable(type: PickedMovie.self) else { return }
+            guard let movie = try await item.loadTransferable(type: PickedMovie.self) else {
+                selectedItem = nil
+                return
+            }
             inputVideoURL = movie.url
+            player = AVPlayer(url: movie.url)
             isAnalyzing = true
             progress = 0.05
             statusText = "Starting..."
 
-            let analyzer = ShotAnalyzer(mlModel: modelManager.mlModel, modelVersion: modelManager.activeVersion)
-            let result = try await analyzer.analyze(
-                videoURL: movie.url,
-                teeAnchorNorm: teeAnchorNorm
-            ) { p, label in
-                Task { @MainActor in
-                    self.progress = p
-                    self.statusText = label
+            let mlModel = modelManager.mlModel
+            let modelVersion = modelManager.activeVersion
+            let teeAnchor = teeAnchorNorm
+
+            let (result, exportedURL) = try await Task.detached(priority: .userInitiated) {
+                let analyzer = ShotAnalyzer(mlModel: mlModel, modelVersion: modelVersion)
+                let result = try await analyzer.analyze(
+                    videoURL: movie.url,
+                    teeAnchorNorm: teeAnchor
+                ) { p, label in
+                    Task { @MainActor in
+                        self.progress = p * 0.85
+                        self.statusText = label
+                    }
                 }
-            }
+                await MainActor.run {
+                    self.progress = 0.90
+                    self.statusText = "Exporting traced MP4..."
+                }
+                let exportedURL = try await ShotTracerExporter.export(inputURL: movie.url, analysis: result)
+                return (result, exportedURL)
+            }.value
+
             analysis = result
-            statusText = "Exporting traced MP4..."
-            tracedVideoURL = try await ShotTracerExporter.export(inputURL: movie.url, analysis: result)
+            tracedVideoURL = exportedURL
+            player?.pause()
+            player = AVPlayer(url: exportedURL)
+            player?.play()
             isAnalyzing = false
+            selectedItem = nil
         } catch {
             isAnalyzing = false
+            selectedItem = nil
             errorMessage = error.localizedDescription
         }
     }
@@ -292,8 +316,10 @@ struct PickedMovie: Transferable {
         FileRepresentation(contentType: .movie) { movie in
             SentTransferredFile(movie.url)
         } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
             let copy = FileManager.default.temporaryDirectory
-                .appendingPathComponent("input-\(UUID().uuidString.prefix(8)).mov")
+                .appendingPathComponent("input-\(UUID().uuidString.prefix(8)).\(ext)")
+            try? FileManager.default.removeItem(at: copy)
             try FileManager.default.copyItem(at: received.file, to: copy)
             return Self(url: copy)
         }

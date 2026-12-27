@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import CoreImage
+import CoreText
 import Foundation
 import UIKit
 
@@ -18,8 +19,11 @@ final class ShotTracerExporter {
         }
 
         let naturalSize = track.naturalSize.applying(track.preferredTransform)
-        let w = max(2, Int(abs(naturalSize.width)))
-        let h = max(2, Int(abs(naturalSize.height)))
+        let rawW = max(2.0, abs(naturalSize.width))
+        let rawH = max(2.0, abs(naturalSize.height))
+        let scale = min(1.0, 1280.0 / max(rawW, rawH))
+        let w = max(2, (Int((rawW * scale).rounded()) / 2) * 2)
+        let h = max(2, (Int((rawH * scale).rounded()) / 2) * 2)
         let fps = max(1.0, Double(track.nominalFrameRate))
 
         let outURL = FileManager.default.temporaryDirectory
@@ -32,7 +36,7 @@ final class ShotTracerExporter {
             AVVideoWidthKey: w,
             AVVideoHeightKey: h,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: w * h * 6,
+                AVVideoAverageBitRateKey: min(12_000_000, w * h * 4),
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             ],
         ]
@@ -59,30 +63,57 @@ final class ShotTracerExporter {
 
         let ciContext = CIContext()
         var frameIdx = 0
+        var firstPTS: CMTime?
+        var lastPTS: CMTime = .invalid
+        let frameStep = CMTime(value: 1, timescale: CMTimeScale(max(1, Int(fps.rounded()))))
 
-        while let sample = readerOutput.copyNextSampleBuffer(),
-              let srcPB = CMSampleBufferGetImageBuffer(sample) {
+        while let sample = readerOutput.copyNextSampleBuffer() {
             while !input.isReadyForMoreMediaData {
                 try await Task.sleep(nanoseconds: 5_000_000)
             }
 
-            let pts = CMTime(value: Int64(frameIdx), timescale: CMTimeScale(fps))
-            var dstPB: CVPixelBuffer?
-            if let pool = adaptor.pixelBufferPool {
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstPB)
+            autoreleasepool {
+                guard let srcPB = CMSampleBufferGetImageBuffer(sample) else { return }
+                let rawPTS = CMSampleBufferGetPresentationTimeStamp(sample)
+                if firstPTS == nil && rawPTS.isValid {
+                    firstPTS = rawPTS
+                }
+                var pts = (firstPTS != nil && rawPTS.isValid)
+                    ? CMTimeSubtract(rawPTS, firstPTS!)
+                    : CMTime(value: Int64(frameIdx) * 1000, timescale: CMTimeScale((fps * 1000).rounded()))
+                if lastPTS.isValid && pts <= lastPTS {
+                    pts = CMTimeAdd(lastPTS, frameStep)
+                }
+                lastPTS = pts
+
+                var dstPB: CVPixelBuffer?
+                if let pool = adaptor.pixelBufferPool {
+                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstPB)
+                }
+                if let pb = dstPB {
+                    let ciImg = CIImage(cvPixelBuffer: srcPB).transformed(by: track.preferredTransform)
+                    let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
+                    let scaled = norm.transformed(by: CGAffineTransform(
+                        scaleX: CGFloat(w) / max(1, norm.extent.width),
+                        y: CGFloat(h) / max(1, norm.extent.height)
+                    ))
+                    ciContext.render(scaled, to: pb)
+                    drawOverlay(on: pb, frameIdx: frameIdx, width: w, height: h, analysis: analysis, color: tracerColor, showBoxes: showBoxes)
+                    adaptor.append(pb, withPresentationTime: pts)
+                }
+                frameIdx += 1
             }
-            if let pb = dstPB {
-                let ciImg = CIImage(cvPixelBuffer: srcPB).transformed(by: track.preferredTransform)
-                let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
-                ciContext.render(norm, to: pb)
-                drawOverlay(on: pb, frameIdx: frameIdx, width: w, height: h, analysis: analysis, color: tracerColor, showBoxes: showBoxes)
-                adaptor.append(pb, withPresentationTime: pts)
-            }
-            frameIdx += 1
         }
 
         input.markAsFinished()
         await writer.finishWriting()
+        if writer.status != .completed {
+            throw writer.error ?? NSError(
+                domain: "ShotTracerExporter",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Video export failed."]
+            )
+        }
         return outURL
     }
 
@@ -160,16 +191,26 @@ final class ShotTracerExporter {
             ctx.setLineWidth(2.5)
             ctx.strokeEllipse(in: CGRect(x: center.x - 10, y: center.y - 10, width: 20, height: 20))
 
-            UIGraphicsPushContext(ctx)
             let badgeText = "Carry: ~\(carry)m (\(String(format: "%.2f", analysis.flightTimeSec))s)"
             let badgeRect = CGRect(x: 18, y: 18, width: 260, height: 38)
             ctx.setFillColor(UIColor.black.withAlphaComponent(0.75).cgColor)
             ctx.fill(badgeRect)
-            badgeText.draw(
-                at: CGPoint(x: 28, y: 27),
-                withAttributes: [.font: UIFont.boldSystemFont(ofSize: 18), .foregroundColor: UIColor.white]
+
+            let attr = NSAttributedString(
+                string: badgeText,
+                attributes: [
+                    .font: UIFont.boldSystemFont(ofSize: 18),
+                    .foregroundColor: UIColor.white,
+                ]
             )
-            UIGraphicsPopContext()
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.saveGState()
+            ctx.translateBy(x: 28, y: 44)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.textMatrix = .identity
+            ctx.textPosition = .zero
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
         }
     }
 }

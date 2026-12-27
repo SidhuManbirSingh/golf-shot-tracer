@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreImage
 import CoreML
 import Foundation
+import UIKit
 import Vision
 
 enum TrackSource: String, Codable {
@@ -57,33 +58,32 @@ final class ShotAnalyzer {
         landingAnchorNorm: CGPoint? = nil,
         progress: @escaping (Double, String) -> Void
     ) async throws -> ShotAnalysis {
-        progress(0.05, "Decoding video frames...")
-        let (frames, fps) = try decodeFrames(from: videoURL)
-        let n = frames.count
+        progress(0.05, "Analyzing video stream...")
+        let stream = try extractStream(
+            from: videoURL,
+            needColorJpegs: vnModel != nil,
+            progress: progress
+        )
+        let grayFrames = stream.grays
+        let jpegs = stream.jpegs
+        let offsets = stream.offsets
+        let fps = stream.fps
+        let w = stream.width
+        let h = stream.height
+        let n = grayFrames.count
         guard n >= 10 else {
             throw NSError(domain: "ShotAnalyzer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Video is too short (fewer than 10 frames)."])
         }
-        let durationSec = Double(n) / fps
-        guard durationSec <= 16.5 else {
-            throw NSError(domain: "ShotAnalyzer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Please trim video to 15 seconds or less."])
-        }
-
-        let w = frames[0].width
-        let h = frames[0].height
-        let grayFrames = frames.map { makeLumaBuffer(from: $0, maxWidth: 340) }
         let gw = grayFrames[0].width
         let gh = grayFrames[0].height
-
-        progress(0.20, "Stabilizing camera motion...")
-        let offsets = CameraStabilizer.computeOffsets(frames: frames)
 
         let isBrightSky = meanSkyLuma(grayFrames[0]) >= 160.0
         let minDiff: Float = isBrightSky ? 7.0 : 11.0
         let minLum: Float = isBrightSky ? 90.0 : 120.0
 
-        progress(0.35, "Locating ball on tee...")
+        progress(0.38, "Locating ball on tee...")
         let (teeWorld, t0) = findTeeAndImpact(
-            frames: frames,
+            jpegs: jpegs,
             grays: grayFrames,
             offsets: offsets,
             teeAnchorNorm: teeAnchorNorm
@@ -114,12 +114,12 @@ final class ShotAnalyzer {
             let txCur = CameraStabilizer.toFrame(worldNorm: curW, offset: offsets[t])
             let roi: CGRect
             if detections.count == 1 {
-                roi = CGRect(
-                    x: max(0, txCur.x - 0.10),
-                    y: max(0, txCur.y - 0.28),
-                    width: 0.36,
-                    height: 0.26
-                ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                roi = makeRoi(
+                    cx: max(0.05, min(0.95, txCur.x + 0.08)),
+                    cy: max(0.05, min(0.95, txCur.y - 0.15)),
+                    rw: 0.36,
+                    rh: 0.26
+                )
             } else {
                 let predF = CameraStabilizer.toFrame(
                     worldNorm: CGPoint(x: curW.x + vx, y: curW.y + vy + 0.5 * gravity),
@@ -129,7 +129,7 @@ final class ShotAnalyzer {
             }
 
             let cands = getCandidates(
-                frame: frames[t],
+                jpegData: t < jpegs.count ? jpegs[t] : nil,
                 grays: grayFrames,
                 t: t,
                 offsets: offsets,
@@ -190,7 +190,7 @@ final class ShotAnalyzer {
                 let roi = makeRoi(cx: searchX, cy: searchY, rw: boxSize, rh: boxSize * CGFloat(w) / CGFloat(max(1, h)))
 
                 let cands = getCandidates(
-                    frame: frames[t],
+                    jpegData: t < jpegs.count ? jpegs[t] : nil,
                     grays: grayFrames,
                     t: t,
                     offsets: offsets,
@@ -296,29 +296,110 @@ final class ShotAnalyzer {
 
     // MARK: - Helpers
 
-    private func decodeFrames(from url: URL) throws -> ([CGImage], Double) {
+    private struct StreamExtraction {
+        let grays: [LumaBuffer]
+        let jpegs: [Data]
+        let offsets: [CGPoint]
+        let fps: Double
+        let width: Int
+        let height: Int
+    }
+
+    private func extractStream(
+        from url: URL,
+        needColorJpegs: Bool,
+        progress: @escaping (Double, String) -> Void
+    ) throws -> StreamExtraction {
         let asset = AVAsset(url: url)
         guard let track = asset.tracks(withMediaType: .video).first else {
             throw NSError(domain: "ShotAnalyzer", code: 3, userInfo: [NSLocalizedDescriptionKey: "No video track found."])
         }
-        let fps = Double(max(1.0, track.nominalFrameRate))
+
+        let durationSec = CMTimeGetSeconds(asset.duration)
+        if durationSec.isFinite && durationSec > 16.5 {
+            throw NSError(domain: "ShotAnalyzer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Please trim video to 15 seconds or less."])
+        }
+
+        let rawFps = Double(max(1.0, track.nominalFrameRate))
+        let frameStride = rawFps > 65.0 ? max(1, Int((rawFps / 60.0).rounded())) : 1
+        let effectiveFps = rawFps / Double(frameStride)
+        let naturalSize = track.naturalSize.applying(track.preferredTransform)
+        let origW = max(2, Int(abs(naturalSize.width)))
+        let origH = max(2, Int(abs(naturalSize.height)))
+
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
         reader.add(output)
         reader.startReading()
 
-        let ciContext = CIContext()
-        var images: [CGImage] = []
-        while let sample = output.copyNextSampleBuffer(),
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sample) {
-            let ciImg = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: track.preferredTransform)
-            let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
-            if let cg = ciContext.createCGImage(norm, from: norm.extent) {
-                images.append(cg)
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        var grays: [LumaBuffer] = []
+        var jpegs: [Data] = []
+        var offsets: [CGPoint] = []
+        var prevSmall: CGImage?
+        var cumX: CGFloat = 0
+        var cumY: CGFloat = 0
+        var rawIdx = 0
+        let maxAnalyzedFrames = 600
+        let expectedFrames = max(1, min(maxAnalyzedFrames, Int(((durationSec.isFinite ? durationSec : 5.0) * effectiveFps).rounded())))
+
+        while let sample = output.copyNextSampleBuffer() {
+            let currentIdx = rawIdx
+            rawIdx += 1
+            if currentIdx % frameStride != 0 { continue }
+            if grays.count >= maxAnalyzedFrames { break }
+
+            autoreleasepool {
+                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+                let ciImg = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: track.preferredTransform)
+                let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
+                let ext = norm.extent
+                guard ext.width > 1, ext.height > 1 else { return }
+
+                // Downscale immediately to <=480px wide for stabilization + luma (keeps RAM tiny even on 4K video)
+                let stabScale = min(1.0, 480.0 / ext.width)
+                let stabImg = norm.transformed(by: CGAffineTransform(scaleX: stabScale, y: stabScale))
+                guard let smallCG = ciContext.createCGImage(stabImg, from: stabImg.extent) else { return }
+
+                grays.append(makeLumaBuffer(from: smallCG, maxWidth: 320))
+
+                if let prev = prevSmall {
+                    let delta = CameraStabilizer.stepOffset(prev: prev, curr: smallCG)
+                    cumX += delta.x
+                    cumY += delta.y
+                    offsets.append(CGPoint(x: cumX, y: cumY))
+                } else {
+                    offsets.append(.zero)
+                }
+                prevSmall = smallCG
+
+                if needColorJpegs {
+                    let mlScale = min(1.0, 640.0 / ext.width)
+                    let mlImg = norm.transformed(by: CGAffineTransform(scaleX: mlScale, y: mlScale))
+                    if let cg640 = ciContext.createCGImage(mlImg, from: mlImg.extent),
+                       let data = UIImage(cgImage: cg640).jpegData(compressionQuality: 0.75) {
+                        jpegs.append(data)
+                    } else {
+                        jpegs.append(Data())
+                    }
+                }
+            }
+
+            if grays.count % 10 == 0 {
+                let pct = 0.05 + 0.30 * min(1.0, Double(grays.count) / Double(expectedFrames))
+                progress(pct, "Decoding & stabilizing (\(grays.count) frames)...")
             }
         }
-        return (images, fps)
+
+        return StreamExtraction(
+            grays: grays,
+            jpegs: jpegs,
+            offsets: offsets,
+            fps: effectiveFps,
+            width: origW,
+            height: origH
+        )
     }
 
     private struct LumaBuffer {
@@ -377,6 +458,7 @@ final class ShotAnalyzer {
         for t in stride(from: max(Int(Double(n) * 0.80), n - 20), to: n - 1, by: 2) {
             late.append(patchMax(grays[t], normPt: CameraStabilizer.toFrame(worldNorm: worldPt, offset: offsets[t])))
         }
+        guard !early.isEmpty else { return (4, 0) }
         let earlyMed = early.sorted()[early.count / 2]
         let lateMed = late.isEmpty ? earlyMed : late.sorted()[late.count / 2]
         let drop = earlyMed - lateMed
@@ -398,7 +480,7 @@ final class ShotAnalyzer {
     }
 
     private func findTeeAndImpact(
-        frames: [CGImage],
+        jpegs: [Data],
         grays: [LumaBuffer],
         offsets: [CGPoint],
         teeAnchorNorm: CGPoint?
@@ -409,13 +491,13 @@ final class ShotAnalyzer {
             return (wPt, t0)
         }
 
-        let probes = [0, 4, 8, 12, 20, 30].filter { $0 < frames.count }
+        let probes = [0, 4, 8, 12, 20, 30].filter { $0 < jpegs.count }
         var bestScore: Float = -1
         var bestWorld = CGPoint(x: 0.5, y: 0.78)
-        var bestT0 = max(2, min(frames.count - 10, Int(Double(frames.count) * 0.35)))
+        var bestT0 = max(2, min(grays.count - 10, Int(Double(grays.count) * 0.35)))
 
         for t in probes {
-            let dets = runCoreML(on: frames[t], roiNorm: CGRect(x: 0.15, y: 0.50, width: 0.70, height: 0.44), minConf: 0.15)
+            let dets = runCoreML(on: jpegs[t], roiNorm: CGRect(x: 0.15, y: 0.50, width: 0.70, height: 0.44), minConf: 0.15)
             for (pt, conf, _) in dets {
                 let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[t])
                 let (t0, drop) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
@@ -427,37 +509,70 @@ final class ShotAnalyzer {
                 }
             }
         }
+
+        // Classical fallback when CoreML is not bundled or found no tee candidate
+        if bestScore < 0 && !grays.isEmpty {
+            let g0 = grays[0]
+            var gridCands: [(CGPoint, Float)] = []
+            for gy in 0..<10 {
+                let ny = 0.55 + (0.37 * CGFloat(gy) / 9.0)
+                for gx in 0..<12 {
+                    let nx = 0.20 + (0.60 * CGFloat(gx) / 11.0)
+                    let pt = CGPoint(x: nx, y: ny)
+                    let val = patchMax(g0, normPt: pt, radius: 5)
+                    if val >= 140.0 {
+                        gridCands.append((pt, val))
+                    }
+                }
+            }
+            for (pt, _) in gridCands.sorted(by: { $0.1 > $1.1 }).prefix(8) {
+                let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[0])
+                let (t0, drop) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
+                if drop >= 14.0 && drop > bestScore {
+                    bestScore = drop
+                    bestWorld = wPt
+                    bestT0 = t0
+                }
+            }
+        }
+
         return (bestWorld, bestT0)
     }
 
-    private func runCoreML(on image: CGImage, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
-        guard let vnModel else { return [] }
-        let req = VNCoreMLRequest(model: vnModel)
-        req.imageCropAndScaleOption = .scaleFit
-        // Convert top-left ROI to Vision bottom-left ROI
-        req.regionOfInterest = CGRect(
+    private func runCoreML(on jpegData: Data?, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
+        guard let vnModel, let jpegData, !jpegData.isEmpty else { return [] }
+        guard !roiNorm.isNull, !roiNorm.isEmpty, roiNorm.width > 0.001, roiNorm.height > 0.001 else { return [] }
+
+        let visionROI = CGRect(
             x: roiNorm.origin.x,
             y: 1.0 - roiNorm.origin.y - roiNorm.height,
             width: roiNorm.width,
             height: roiNorm.height
-        )
-        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
-        do {
-            try handler.perform([req])
-            guard let results = req.results as? [VNRecognizedObjectObservation] else { return [] }
-            return results.compactMap { obs in
-                guard obs.confidence >= minConf else { return nil }
-                let box = obs.boundingBox
-                if max(box.width, box.height) > 0.12 { return nil }
-                return (CGPoint(x: box.midX, y: 1.0 - box.midY), obs.confidence, .coreml)
+        ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard !visionROI.isNull, !visionROI.isEmpty, visionROI.width > 0.001, visionROI.height > 0.001 else { return [] }
+
+        return autoreleasepool {
+            let req = VNCoreMLRequest(model: vnModel)
+            req.imageCropAndScaleOption = .scaleFit
+            req.regionOfInterest = visionROI
+            let handler = VNImageRequestHandler(data: jpegData, orientation: .up, options: [:])
+            do {
+                try handler.perform([req])
+                guard let results = req.results as? [VNRecognizedObjectObservation] else { return [] }
+                return results.compactMap { obs in
+                    guard obs.confidence >= minConf else { return nil }
+                    let box = obs.boundingBox
+                    if max(box.width, box.height) > 0.12 { return nil }
+                    return (CGPoint(x: box.midX, y: 1.0 - box.midY), obs.confidence, .coreml)
+                }
+            } catch {
+                return []
             }
-        } catch {
-            return []
         }
     }
 
     private func getCandidates(
-        frame: CGImage,
+        jpegData: Data?,
         grays: [LumaBuffer],
         t: Int,
         offsets: [CGPoint],
@@ -467,10 +582,11 @@ final class ShotAnalyzer {
         minLum: Float,
         allowStreak: Bool
     ) -> [(CGPoint, Float, TrackSource)] {
+        guard !roiNorm.isNull, !roiNorm.isEmpty, roiNorm.width > 0, roiNorm.height > 0 else { return [] }
         var out: [(CGPoint, Float, TrackSource)] = []
 
         // 1) CoreML ROI detections
-        for (pt, conf, src) in runCoreML(on: frame, roiNorm: roiNorm, minConf: 0.04) {
+        for (pt, conf, src) in runCoreML(on: jpegData, roiNorm: roiNorm, minConf: 0.04) {
             let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[t])
             out.append((wPt, conf, src))
         }
@@ -480,10 +596,10 @@ final class ShotAnalyzer {
             let gPrev = grays[t - 1]
             let gCurr = grays[t]
             let gNext = grays[t + 1]
-            let x1 = max(0, Int(roiNorm.minX * CGFloat(gCurr.width)))
-            let y1 = max(0, Int(roiNorm.minY * CGFloat(gCurr.height)))
-            let x2 = min(gCurr.width - 1, Int(roiNorm.maxX * CGFloat(gCurr.width)))
-            let y2 = min(gCurr.height - 1, Int(roiNorm.maxY * CGFloat(gCurr.height)))
+            let x1 = max(0, min(gCurr.width - 1, Int(roiNorm.minX * CGFloat(gCurr.width))))
+            let y1 = max(0, min(gCurr.height - 1, Int(roiNorm.minY * CGFloat(gCurr.height))))
+            let x2 = max(0, min(gCurr.width - 1, Int(roiNorm.maxX * CGFloat(gCurr.width))))
+            let y2 = max(0, min(gCurr.height - 1, Int(roiNorm.maxY * CGFloat(gCurr.height))))
 
             var bestDiff: Float = 0
             var bestX = x1
@@ -493,20 +609,22 @@ final class ShotAnalyzer {
             let dxNext = Int(((offsets[t].x - offsets[t + 1].x) * CGFloat(gCurr.width)).rounded())
             let dyNext = Int(((offsets[t].y - offsets[t + 1].y) * CGFloat(gCurr.height)).rounded())
 
-            for y in y1...y2 {
-                let py = max(0, min(gCurr.height - 1, y - dyPrev))
-                let ny = max(0, min(gCurr.height - 1, y - dyNext))
-                for x in x1...x2 {
-                    let px = max(0, min(gCurr.width - 1, x - dxPrev))
-                    let nx = max(0, min(gCurr.width - 1, x - dxNext))
-                    let cVal = Float(gCurr.data[y * gCurr.width + x])
-                    let pVal = Float(gPrev.data[py * gPrev.width + px])
-                    let nVal = Float(gNext.data[ny * gNext.width + nx])
-                    let diff = isBrightSky ? (min(pVal, nVal) - cVal) : (cVal - max(pVal, nVal))
-                    if diff >= minDiff && (isBrightSky || cVal >= minLum) && diff > bestDiff {
-                        bestDiff = diff
-                        bestX = x
-                        bestY = y
+            if x1 <= x2 && y1 <= y2 {
+                for y in y1...y2 {
+                    let py = max(0, min(gCurr.height - 1, y - dyPrev))
+                    let ny = max(0, min(gCurr.height - 1, y - dyNext))
+                    for x in x1...x2 {
+                        let px = max(0, min(gCurr.width - 1, x - dxPrev))
+                        let nx = max(0, min(gCurr.width - 1, x - dxNext))
+                        let cVal = Float(gCurr.data[y * gCurr.width + x])
+                        let pVal = Float(gPrev.data[py * gPrev.width + px])
+                        let nVal = Float(gNext.data[ny * gNext.width + nx])
+                        let diff = isBrightSky ? (min(pVal, nVal) - cVal) : (cVal - max(pVal, nVal))
+                        if diff >= minDiff && (isBrightSky || cVal >= minLum) && diff > bestDiff {
+                            bestDiff = diff
+                            bestX = x
+                            bestY = y
+                        }
                     }
                 }
             }
