@@ -48,6 +48,13 @@ jobs:
         run: |
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/GolfShotTracer.app Payload/
+          echo "=== App Bundle Contents ==="
+          ls -la Payload/GolfShotTracer.app
+          if [ -d "Payload/GolfShotTracer.app/GolfBallDetector.mlmodelc" ]; then
+            echo "CoreML bundle verified: GolfBallDetector.mlmodelc"
+          else
+            echo "Notice: GolfBallDetector.mlmodelc not bundled (app will use Classical CV + Kalman fallback until generated via scripts/export_coreml.py)"
+          fi
           zip -r GolfShotTracer.ipa Payload
           ls -lh GolfShotTracer.ipa
 

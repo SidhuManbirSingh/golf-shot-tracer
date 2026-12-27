@@ -11,6 +11,7 @@ final class ShotTracerExporter {
         inputURL: URL,
         analysis: ShotAnalysis,
         tracerColor: UIColor = .orange,
+        glowThickness: CGFloat = 5.0,
         showBoxes: Bool = true
     ) async throws -> URL {
         let asset = AVAsset(url: inputURL)
@@ -18,9 +19,9 @@ final class ShotTracerExporter {
             throw NSError(domain: "ShotTracerExporter", code: 1, userInfo: [NSLocalizedDescriptionKey: "No video track"])
         }
 
-        let naturalSize = track.naturalSize.applying(track.preferredTransform)
-        let rawW = max(2.0, abs(naturalSize.width))
-        let rawH = max(2.0, abs(naturalSize.height))
+        let upright = VideoOrientation.uprightSize(naturalSize: track.naturalSize, preferredTransform: track.preferredTransform)
+        let rawW = upright.width
+        let rawH = upright.height
         let scale = min(1.0, 1280.0 / max(rawW, rawH))
         let w = max(2, (Int((rawW * scale).rounded()) / 2) * 2)
         let h = max(2, (Int((rawH * scale).rounded()) / 2) * 2)
@@ -91,14 +92,13 @@ final class ShotTracerExporter {
                     CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstPB)
                 }
                 if let pb = dstPB {
-                    let ciImg = CIImage(cvPixelBuffer: srcPB).transformed(by: track.preferredTransform)
-                    let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
+                    let norm = VideoOrientation.uprightImage(from: srcPB, preferredTransform: track.preferredTransform)
                     let scaled = norm.transformed(by: CGAffineTransform(
                         scaleX: CGFloat(w) / max(1, norm.extent.width),
                         y: CGFloat(h) / max(1, norm.extent.height)
                     ))
                     ciContext.render(scaled, to: pb)
-                    drawOverlay(on: pb, frameIdx: frameIdx, width: w, height: h, analysis: analysis, color: tracerColor, showBoxes: showBoxes)
+                    drawOverlay(on: pb, frameIdx: frameIdx, width: w, height: h, analysis: analysis, color: tracerColor, glowThickness: glowThickness, showBoxes: showBoxes)
                     adaptor.append(pb, withPresentationTime: pts)
                 }
                 frameIdx += 1
@@ -124,6 +124,7 @@ final class ShotTracerExporter {
         height: Int,
         analysis: ShotAnalysis,
         color: UIColor,
+        glowThickness: CGFloat,
         showBoxes: Bool
     ) {
         guard frameIdx >= analysis.impactFrame else { return }
@@ -155,21 +156,22 @@ final class ShotTracerExporter {
                 if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
             }
             // Glow
+            let baseWidth = max(2.5, glowThickness * (CGFloat(width) / 400.0))
             ctx.addPath(path)
             ctx.setStrokeColor(color.withAlphaComponent(0.35).cgColor)
-            ctx.setLineWidth(max(8, CGFloat(width) * 0.013))
+            ctx.setLineWidth(baseWidth * 2.2)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             ctx.strokePath()
             // Core
             ctx.addPath(path)
             ctx.setStrokeColor(color.cgColor)
-            ctx.setLineWidth(max(3, CGFloat(width) * 0.005))
+            ctx.setLineWidth(baseWidth)
             ctx.strokePath()
             // Center highlight
             ctx.addPath(path)
             ctx.setStrokeColor(UIColor.white.cgColor)
-            ctx.setLineWidth(max(1.5, CGFloat(width) * 0.002))
+            ctx.setLineWidth(max(1.5, baseWidth * 0.35))
             ctx.strokePath()
         }
 

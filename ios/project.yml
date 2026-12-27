@@ -30,6 +30,9 @@ targets:
           - "*.xcodeproj/**"
       - path: ../public/models/model_manifest.json
         buildPhase: resources
+      - path: Models
+        optional: true
+        buildPhase: resources
     info:
       path: Info.plist
       properties:

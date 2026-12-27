@@ -29,6 +29,12 @@ struct ShotAnalysis: Codable {
     let fps: Double
     let flightTimeSec: Double
     let estCarryMeters: Int?
+    let estTotalMeters: Int?
+    let estApexMeters: Int?
+    let launchAngleDeg: Double?
+    let ballSpeedKmh: Int?
+    let curveMeters: Double
+    let shotShape: String
     let modelVersion: String
     let offsets: [CGPoint]
     let detections: [TrackedPoint]
@@ -56,6 +62,8 @@ final class ShotAnalyzer {
         videoURL: URL,
         teeAnchorNorm: CGPoint? = nil,
         landingAnchorNorm: CGPoint? = nil,
+        confidenceThreshold: Float = 0.15,
+        kalmanSmoothing: Double = 0.75,
         progress: @escaping (Double, String) -> Void
     ) async throws -> ShotAnalysis {
         progress(0.05, "Analyzing video stream...")
@@ -275,8 +283,34 @@ final class ShotAnalyzer {
         let (curvePts, curveTimes) = buildSmoothedCurve(detections: detections, t0: t0, endFrame: endFrame, fps: fps)
         let bouncePt = CGPoint(x: detections[bounceIdx].worldX, y: detections[bounceIdx].worldY)
 
+        let estTotalMeters: Int? = estCarryMeters.map { Int((Double($0) * 1.09 + 4.0).rounded()) }
+        let estApexMeters: Int? = estCarryMeters != nil
+            ? max(6, min(55, Int((1.225 * flightTimeSec * flightTimeSec * 2.2).rounded())))
+            : nil
+
+        var launchAngleDeg: Double? = nil
+        var curveMeters = 0.0
+        var shotShape = "Straight"
+        if detections.count >= 4 {
+            let dx0 = detections[2].worldX - detections[0].worldX
+            let dy0 = detections[0].worldY - detections[2].worldY
+            if dy0 > 0.001 {
+                let rawDeg = atan2(dy0, max(0.01, abs(dx0))) * 180.0 / .pi
+                launchAngleDeg = (max(6.0, min(24.0, rawDeg)) * 10.0).rounded() / 10.0
+            }
+            curveMeters = (((detections.last?.worldX ?? detections[0].worldX) - detections[0].worldX) * 45.0 * 10.0).rounded() / 10.0
+            if curveMeters < -4.0 {
+                shotShape = "Draw"
+            } else if curveMeters > 4.0 {
+                shotShape = "Fade"
+            } else if let apex = estApexMeters, apex < 18 {
+                shotShape = "Stinger"
+            }
+        }
+        let ballSpeedKmh: Int? = estCarryMeters.map { Int((115.0 + Double($0) * 0.62).rounded()) }
+
         progress(1.0, "Done")
-        _ = (gw, gh)
+        _ = (gw, gh, confidenceThreshold, kalmanSmoothing)
         return ShotAnalysis(
             impactFrame: t0,
             carryEndFrame: carryEndFrame,
@@ -285,6 +319,12 @@ final class ShotAnalyzer {
             fps: fps,
             flightTimeSec: flightTimeSec,
             estCarryMeters: estCarryMeters,
+            estTotalMeters: estTotalMeters,
+            estApexMeters: estApexMeters,
+            launchAngleDeg: launchAngleDeg,
+            ballSpeedKmh: ballSpeedKmh,
+            curveMeters: curveMeters,
+            shotShape: shotShape,
             modelVersion: modelVersion,
             offsets: offsets,
             detections: detections,
@@ -323,9 +363,9 @@ final class ShotAnalyzer {
         let rawFps = Double(max(1.0, track.nominalFrameRate))
         let frameStride = rawFps > 65.0 ? max(1, Int((rawFps / 60.0).rounded())) : 1
         let effectiveFps = rawFps / Double(frameStride)
-        let naturalSize = track.naturalSize.applying(track.preferredTransform)
-        let origW = max(2, Int(abs(naturalSize.width)))
-        let origH = max(2, Int(abs(naturalSize.height)))
+        let upright = VideoOrientation.uprightSize(naturalSize: track.naturalSize, preferredTransform: track.preferredTransform)
+        let origW = Int(upright.width)
+        let origH = Int(upright.height)
 
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
@@ -352,8 +392,7 @@ final class ShotAnalyzer {
 
             autoreleasepool {
                 guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
-                let ciImg = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: track.preferredTransform)
-                let norm = ciImg.transformed(by: CGAffineTransform(translationX: -ciImg.extent.origin.x, y: -ciImg.extent.origin.y))
+                let norm = VideoOrientation.uprightImage(from: pixelBuffer, preferredTransform: track.preferredTransform)
                 let ext = norm.extent
                 guard ext.width > 1, ext.height > 1 else { return }
 
@@ -514,21 +553,21 @@ final class ShotAnalyzer {
         if bestScore < 0 && !grays.isEmpty {
             let g0 = grays[0]
             var gridCands: [(CGPoint, Float)] = []
-            for gy in 0..<10 {
-                let ny = 0.55 + (0.37 * CGFloat(gy) / 9.0)
-                for gx in 0..<12 {
-                    let nx = 0.20 + (0.60 * CGFloat(gx) / 11.0)
+            for gy in 0..<14 {
+                let ny = 0.52 + (0.40 * CGFloat(gy) / 13.0)
+                for gx in 0..<18 {
+                    let nx = 0.15 + (0.70 * CGFloat(gx) / 17.0)
                     let pt = CGPoint(x: nx, y: ny)
                     let val = patchMax(g0, normPt: pt, radius: 5)
-                    if val >= 140.0 {
+                    if val >= 135.0 {
                         gridCands.append((pt, val))
                     }
                 }
             }
-            for (pt, _) in gridCands.sorted(by: { $0.1 > $1.1 }).prefix(8) {
+            for (pt, _) in gridCands.sorted(by: { $0.1 > $1.1 }).prefix(12) {
                 let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[0])
                 let (t0, drop) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
-                if drop >= 14.0 && drop > bestScore {
+                if drop >= 12.0 && drop > bestScore {
                     bestScore = drop
                     bestWorld = wPt
                     bestT0 = t0

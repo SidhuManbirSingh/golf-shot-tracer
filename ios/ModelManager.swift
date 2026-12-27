@@ -17,6 +17,7 @@ final class ModelManager: ObservableObject {
     @Published private(set) var activeVersion: String = "1.0.0"
     @Published private(set) var activeModelName: String = "GolfBallDetector"
     @Published private(set) var isLoaded: Bool = false
+    @Published private(set) var engineStatus: String = "Classical CV + Kalman"
     @Published private(set) var lastError: String?
 
     private(set) var mlModel: MLModel?
@@ -50,28 +51,34 @@ final class ModelManager: ObservableObject {
                 }
                 mlModel = try MLModel(contentsOf: compiledURL, configuration: config)
                 isLoaded = true
+                engineStatus = "CoreML · Apple Neural Engine"
                 return
             } catch {
-                lastError = "Custom model load failed, falling back to bundled v\(activeVersion): \(error.localizedDescription)"
+                lastError = "Custom model load failed, falling back to Classical CV: \(error.localizedDescription)"
             }
         }
 
-        // 2) Fall back to bundled v1.0.0 CoreML model
+        // 2) Fall back to bundled v1.0.0 CoreML model (.mlmodelc or .mlpackage)
         let resourceName = (manifest?.activeCoreML ?? "GolfBallDetector.mlmodelc")
             .replacingOccurrences(of: ".mlmodelc", with: "")
             .replacingOccurrences(of: ".mlpackage", with: "")
 
-        if let bundleURL = Bundle.main.url(forResource: resourceName, withExtension: "mlmodelc") {
+        if let bundleURL = Bundle.main.url(forResource: resourceName, withExtension: "mlmodelc")
+            ?? Bundle.main.url(forResource: resourceName, withExtension: "mlmodelc", subdirectory: "Models") {
             do {
                 mlModel = try MLModel(contentsOf: bundleURL, configuration: config)
                 isLoaded = true
+                engineStatus = "CoreML · Apple Neural Engine"
             } catch {
                 lastError = "Bundled model error: \(error.localizedDescription)"
                 isLoaded = false
+                engineStatus = "Classical CV + Kalman"
             }
         } else {
-            lastError = "Add \(resourceName).mlmodelc to the Xcode target (see ios/README.md)."
+            // Classical CV + 3-frame top-hat + Kalman works out-of-the-box without a bundled .mlmodelc
+            mlModel = nil
             isLoaded = false
+            engineStatus = "Classical CV + Kalman"
         }
     }
 
