@@ -619,16 +619,49 @@ final class ShotAnalyzer {
 
     private func decodeRawYolo(_ arr: MLMultiArray, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
         let shape = arr.shape.map { $0.intValue }
-        // Expect [1, 5, N] or [5, N] where channels are [cx, cy, w, h, conf] in 640x640 pixel space
         guard shape.count >= 2 else { return [] }
+
+        let isFloat32 = arr.dataType == .float32
+        let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+
+        // Case A: End-to-end YOLO26n output [1, N, 6] or [N, 6] where each row is [x1, y1, x2, y2, conf, class_id] in 640x640 space
+        let lastDim = shape.last ?? 0
+        let secondLast = shape.count >= 2 ? shape[shape.count - 2] : 0
+        if lastDim == 6 && secondLast > 0 {
+            let sR = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
+            let sC = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
+            func rowVal(_ r: Int, _ c: Int) -> Float {
+                if isFloat32 { return ptr[r * sR + c * sC] }
+                return arr[r * sR + c * sC].floatValue
+            }
+
+            var dets: [(CGPoint, Float, TrackSource)] = []
+            for r in 0..<secondLast {
+                let conf = rowVal(r, 4)
+                if conf < minConf { continue }
+                let x1 = CGFloat(rowVal(r, 0)) / 640.0
+                let y1 = CGFloat(rowVal(r, 1)) / 640.0
+                let x2 = CGFloat(rowVal(r, 2)) / 640.0
+                let y2 = CGFloat(rowVal(r, 3)) / 640.0
+                let bw = x2 - x1
+                let bh = y2 - y1
+                if bw <= 0 || bh <= 0 || max(bw, bh) > 0.16 { continue }
+                let midX = (x1 + x2) * 0.5
+                let midY = (y1 + y2) * 0.5
+                let fx = roiNorm.origin.x + midX * roiNorm.width
+                let fy = roiNorm.origin.y + midY * roiNorm.height
+                dets.append((CGPoint(x: fx, y: fy), conf, .coreml))
+            }
+            return dets.sorted { $0.1 > $1.1 }
+        }
+
+        // Case B: Classic YOLO [1, 5, N] or [5, N] where channels are [cx, cy, w, h, conf] in 640x640 pixel space
         let channels = shape.count == 3 ? shape[1] : shape[0]
         let anchors = shape.count == 3 ? shape[2] : shape[1]
         guard channels >= 5, anchors > 0 else { return [] }
 
         let sC = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
         let sA = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
-        let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
-        let isFloat32 = arr.dataType == .float32
 
         func val(_ c: Int, _ a: Int) -> Float {
             if isFloat32 { return ptr[c * sC + a * sA] }

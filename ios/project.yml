@@ -30,9 +30,7 @@ targets:
           - "*.xcodeproj/**"
       - path: ../public/models/model_manifest.json
         buildPhase: resources
-      - path: Models
-        optional: true
-        buildPhase: resources
+      - path: Models/GolfBallDetector.mlpackage
     info:
       path: Info.plist
       properties:
