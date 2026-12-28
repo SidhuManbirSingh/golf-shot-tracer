@@ -211,6 +211,7 @@ final class ShotAnalyzer {
                 )
             }
         }
+        }
 
         // Stage 2: Tight velocity-pushed ROI (~4x D) following ALL the way through the last frame
         let baseRoiDiam = max(0.11, min(0.22, 4.0 * teeDiam))
