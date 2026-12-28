@@ -72,11 +72,9 @@ final class ShotAnalyzer {
         progress(0.05, "Analyzing video stream...")
         let stream = try extractStream(
             from: videoURL,
-            needColorJpegs: vnModel != nil,
             progress: progress
         )
         let grayFrames = stream.grays
-        let jpegs = stream.jpegs
         let offsets = stream.offsets
         let fps = stream.fps
         let w = stream.width
@@ -94,7 +92,7 @@ final class ShotAnalyzer {
 
         progress(0.38, "Locating ball on tee...")
         let (teeWorld, t0, teeDiam) = findTeeAndImpact(
-            jpegs: jpegs,
+            teeProbes: stream.teeProbes,
             grays: grayFrames,
             offsets: offsets,
             isBrightSky: isBrightSky,
@@ -112,6 +110,11 @@ final class ShotAnalyzer {
             )
         ]
 
+        // Pass 2: stream upright CGImages on-demand starting from t0+1 (zero JPEG RAM cache!)
+        let flightReader: FlightFrameReader? = vnModel != nil
+            ? (try? FlightFrameReader(url: videoURL, startFrame: t0 + 1, fps: fps))
+            : nil
+
         var curW = teeWorld
         var vx: CGFloat = 0
         var vy: CGFloat = 0
@@ -120,38 +123,42 @@ final class ShotAnalyzer {
         let launchFrames = min(15, max(10, Int((fps * 0.45).rounded())))
 
         // Stage 1: Launch window (wider educated-guess ROI for the fast first 10-15 frames)
-        for t in (t0 + 1)..<min(n, t0 + launchFrames + 1) {
-            let dtFrames = t - t0
-            let txCur = CameraStabilizer.toFrame(worldNorm: curW, offset: offsets[t])
-            let roi: CGRect
-            if detections.count == 1 {
-                roi = CGRect(
-                    x: max(0, txCur.x - 0.09),
-                    y: max(0, txCur.y - 0.30),
-                    width: 0.42,
-                    height: 0.28
-                ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-            } else {
-                let dfStep = CGFloat(max(1, t - detections.last!.frameIndex))
-                let predF = CameraStabilizer.toFrame(
-                    worldNorm: CGPoint(x: curW.x + vx * dfStep, y: curW.y + vy * dfStep + 0.5 * gravity * dfStep * dfStep),
-                    offset: offsets[t]
-                )
-                let roiW = max(0.16, min(0.28, 6.0 * teeDiam))
-                roi = makeRoi(cx: predF.x, cy: predF.y, rw: roiW, rh: roiW * CGFloat(w) / CGFloat(max(1, h)))
-            }
+        let launchStart = t0 + 1
+        let launchEnd = min(n, t0 + launchFrames + 1)
+        if launchStart < launchEnd {
+            for t in launchStart..<launchEnd {
+                let dtFrames = t - t0
+                let txCur = CameraStabilizer.toFrame(worldNorm: curW, offset: offsets[t])
+                let roi: CGRect
+                if detections.count == 1 {
+                    roi = makeRoi(
+                        cx: max(0.05, min(0.95, txCur.x + 0.12)),
+                        cy: max(0.05, min(0.95, txCur.y - 0.16)),
+                        rw: 0.42,
+                        rh: 0.28
+                    )
+                } else {
+                    let dfStep = CGFloat(max(1, t - detections.last!.frameIndex))
+                    let predF = CameraStabilizer.toFrame(
+                        worldNorm: CGPoint(x: curW.x + vx * dfStep, y: curW.y + vy * dfStep + 0.5 * gravity * dfStep * dfStep),
+                        offset: offsets[t]
+                    )
+                    let roiW = max(0.16, min(0.28, 6.0 * teeDiam))
+                    roi = makeRoi(cx: predF.x, cy: predF.y, rw: roiW, rh: roiW * CGFloat(w) / CGFloat(max(1, h)))
+                }
 
-            let cands = getCandidates(
-                jpegData: t < jpegs.count ? jpegs[t] : nil,
-                grays: grayFrames,
-                t: t,
-                offsets: offsets,
-                roiNorm: roi,
-                isBrightSky: isBrightSky,
-                minDiff: minDiff,
-                minLum: minLum,
-                allowStreak: dtFrames <= 10
-            )
+                let frameCG = flightReader?.nextFrame(targetFrame: t)
+                let cands = getCandidates(
+                    cgImage: frameCG,
+                    grays: grayFrames,
+                    t: t,
+                    offsets: offsets,
+                    roiNorm: roi,
+                    isBrightSky: isBrightSky,
+                    minDiff: minDiff,
+                    minLum: minLum,
+                    allowStreak: dtFrames <= 10
+                )
 
             let valid = cands.compactMap { c -> (CGPoint, Float, TrackSource, CGFloat)? in
                 let cw = c.0
@@ -210,63 +217,66 @@ final class ShotAnalyzer {
         var missed = 0
         if detections.count >= 2 {
             let startFollow = detections.last!.frameIndex + 1
-            for t in startFollow..<n {
-                vx *= 0.96
-                vy = vy * 0.96 + gravity
-                let predW = CGPoint(x: curW.x + vx, y: curW.y + vy)
-                let predF = CameraStabilizer.toFrame(worldNorm: predW, offset: offsets[t])
+            if startFollow < n {
+                for t in startFollow..<n {
+                    vx *= 0.96
+                    vy = vy * 0.96 + gravity
+                    let predW = CGPoint(x: curW.x + vx, y: curW.y + vy)
+                    let predF = CameraStabilizer.toFrame(worldNorm: predW, offset: offsets[t])
 
-                let searchX = max(0.05, min(0.95, predF.x))
-                let searchY = max(0.05, min(0.95, predF.y))
-                let scaleMult: CGFloat = missed < 2 ? 1.0 : (missed < 6 ? 1.5 : 2.0)
-                let boxW = min(0.40, baseRoiDiam * scaleMult)
-                let roi = makeRoi(cx: searchX, cy: searchY, rw: boxW, rh: boxW * CGFloat(w) / CGFloat(max(1, h)))
+                    let searchX = max(0.05, min(0.95, predF.x))
+                    let searchY = max(0.05, min(0.95, predF.y))
+                    let scaleMult: CGFloat = missed < 2 ? 1.0 : (missed < 6 ? 1.5 : 2.0)
+                    let boxW = min(0.40, baseRoiDiam * scaleMult)
+                    let roi = makeRoi(cx: searchX, cy: searchY, rw: boxW, rh: boxW * CGFloat(w) / CGFloat(max(1, h)))
 
-                let cands = getCandidates(
-                    jpegData: t < jpegs.count ? jpegs[t] : nil,
-                    grays: grayFrames,
-                    t: t,
-                    offsets: offsets,
-                    roiNorm: roi,
-                    isBrightSky: isBrightSky,
-                    minDiff: minDiff,
-                    minLum: minLum,
-                    allowStreak: false
-                )
-
-                let gate: CGFloat = (missed < 2 ? 0.065 : 0.095) + CGFloat(min(missed, 12)) * 0.014
-                let near = cands.compactMap { c -> (CGPoint, Float, TrackSource, CGFloat)? in
-                    let dist = hypot(c.0.x - predW.x, c.0.y - predW.y)
-                    if c.0.y >= teeWorld.y - 0.02 || dist > gate { return nil }
-                    let weight: CGFloat = (c.2 == .tophat && c.1 >= 0.45) ? 1.0 : (c.2 == .coreml ? 0.95 : 0.55)
-                    return (c.0, c.1, c.2, weight * CGFloat(c.1) - 7.5 * dist)
-                }
-
-                if let best = near.max(by: { $0.3 < $1.3 }) {
-                    let alpha: CGFloat = 0.58
-                    vx = (1 - alpha) * vx + alpha * (best.0.x - curW.x)
-                    vy = (1 - alpha) * vy + alpha * (best.0.y - curW.y)
-                    curW = best.0
-                    detections.append(
-                        TrackedPoint(
-                            frameIndex: t,
-                            timeSec: Double(t) / fps,
-                            worldX: Double(curW.x),
-                            worldY: Double(curW.y),
-                            source: best.2
-                        )
+                    let frameCG = flightReader?.nextFrame(targetFrame: t)
+                    let cands = getCandidates(
+                        cgImage: frameCG,
+                        grays: grayFrames,
+                        t: t,
+                        offsets: offsets,
+                        roiNorm: roi,
+                        isBrightSky: isBrightSky,
+                        minDiff: minDiff,
+                        minLum: minLum,
+                        allowStreak: false
                     )
-                    missed = 0
-                } else {
-                    missed += 1
-                    if missed <= 12 {
-                        curW = predW
-                    }
-                }
 
-                if t % 8 == 0 {
-                    let pct = 0.45 + 0.45 * Double(t - startFollow) / Double(max(1, n - startFollow))
-                    progress(pct, "Tracking frame \(t)/\(n)...")
+                    let gate: CGFloat = (missed < 2 ? 0.065 : 0.095) + CGFloat(min(missed, 12)) * 0.014
+                    let near = cands.compactMap { c -> (CGPoint, Float, TrackSource, CGFloat)? in
+                        let dist = hypot(c.0.x - predW.x, c.0.y - predW.y)
+                        if c.0.y >= teeWorld.y - 0.02 || dist > gate { return nil }
+                        let weight: CGFloat = (c.2 == .tophat && c.1 >= 0.45) ? 1.0 : (c.2 == .coreml ? 0.95 : 0.55)
+                        return (c.0, c.1, c.2, weight * CGFloat(c.1) - 7.5 * dist)
+                    }
+
+                    if let best = near.max(by: { $0.3 < $1.3 }) {
+                        let alpha: CGFloat = 0.58
+                        vx = (1 - alpha) * vx + alpha * (best.0.x - curW.x)
+                        vy = (1 - alpha) * vy + alpha * (best.0.y - curW.y)
+                        curW = best.0
+                        detections.append(
+                            TrackedPoint(
+                                frameIndex: t,
+                                timeSec: Double(t) / fps,
+                                worldX: Double(curW.x),
+                                worldY: Double(curW.y),
+                                source: best.2
+                            )
+                        )
+                        missed = 0
+                    } else {
+                        missed += 1
+                        if missed <= 12 {
+                            curW = predW
+                        }
+                    }
+
+                    if t % 8 == 0 {
+                        let pct = 0.45 + 0.45 * Double(t - startFollow) / Double(max(1, n - startFollow))
+                        progress(pct, "Tracking frame \(t)/\(n)...")
+                    }
                 }
             }
         }
@@ -366,10 +376,16 @@ final class ShotAnalyzer {
 
     // MARK: - Helpers
 
+    private struct TeeProbeHit {
+        let frameIndex: Int
+        let point: CGPoint
+        let confidence: Float
+    }
+
     private struct StreamExtraction {
         let grays: [LumaBuffer]
-        let jpegs: [Data]
         let offsets: [CGPoint]
+        let teeProbes: [TeeProbeHit]
         let fps: Double
         let width: Int
         let height: Int
@@ -377,7 +393,6 @@ final class ShotAnalyzer {
 
     private func extractStream(
         from url: URL,
-        needColorJpegs: Bool,
         progress: @escaping (Double, String) -> Void
     ) throws -> StreamExtraction {
         let asset = AVAsset(url: url)
@@ -392,7 +407,6 @@ final class ShotAnalyzer {
 
         // Process EVERY frame sequentially without skipping (accuracy over speed)
         let rawFps = Double(max(1.0, track.nominalFrameRate))
-        let frameStride = 1
         let effectiveFps = rawFps
         let upright = VideoOrientation.uprightSize(naturalSize: track.naturalSize, preferredTransform: track.preferredTransform)
         let origW = Int(upright.width)
@@ -406,20 +420,18 @@ final class ShotAnalyzer {
 
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
         var grays: [LumaBuffer] = []
-        var jpegs: [Data] = []
         var offsets: [CGPoint] = []
+        var teeProbes: [TeeProbeHit] = []
         var prevSmall: CGImage?
         var cumX: CGFloat = 0
         var cumY: CGFloat = 0
-        var rawIdx = 0
         let maxAnalyzedFrames = 1200
         let expectedFrames = max(1, min(maxAnalyzedFrames, Int(((durationSec.isFinite ? durationSec : 8.0) * effectiveFps).rounded())))
+        let probeSet: Set<Int> = [0, 4, 8, 12, 20, 30]
 
         while let sample = output.copyNextSampleBuffer() {
-            let currentIdx = rawIdx
-            rawIdx += 1
-            if currentIdx % frameStride != 0 { continue }
             if grays.count >= maxAnalyzedFrames { break }
+            let frameIdx = grays.count
 
             autoreleasepool {
                 guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
@@ -427,12 +439,12 @@ final class ShotAnalyzer {
                 let ext = norm.extent
                 guard ext.width > 1, ext.height > 1 else { return }
 
-                // Downscale immediately to <=480px wide for stabilization + luma (keeps RAM tiny even on 4K video)
+                // Downscale immediately to <=480px wide for stabilization + luma (zero full-res RAM growth)
                 let stabScale = min(1.0, 480.0 / ext.width)
                 let stabImg = norm.transformed(by: CGAffineTransform(scaleX: stabScale, y: stabScale))
                 guard let smallCG = ciContext.createCGImage(stabImg, from: stabImg.extent) else { return }
 
-                grays.append(makeLumaBuffer(from: smallCG, maxWidth: 320))
+                grays.append(makeLumaBuffer(from: smallCG, maxWidth: 280))
 
                 if let prev = prevSmall {
                     let delta = CameraStabilizer.stepOffset(prev: prev, curr: smallCG)
@@ -444,18 +456,26 @@ final class ShotAnalyzer {
                 }
                 prevSmall = smallCG
 
-                if needColorJpegs {
+                // Run CoreML tee probe directly on live frame without caching JPEGs in RAM
+                if vnModel != nil && (probeSet.contains(frameIdx) || frameIdx % 30 == 0) {
                     let mlScale = min(1.0, 640.0 / ext.width)
                     let mlImg = norm.transformed(by: CGAffineTransform(scaleX: mlScale, y: mlScale))
-                    if let cg640 = ciContext.createCGImage(mlImg, from: mlImg.extent),
-                       let data = UIImage(cgImage: cg640).jpegData(compressionQuality: 0.75) {
-                        jpegs.append(data)
-                    } else {
-                        jpegs.append(Data())
+                    if let cg640 = ciContext.createCGImage(mlImg, from: mlImg.extent) {
+                        let dets = runCoreML(
+                            onCGImage: cg640,
+                            roiNorm: CGRect(x: 0.15, y: 0.50, width: 0.70, height: 0.45),
+                            minConf: 0.16
+                        )
+                        for (pt, conf, _) in dets {
+                            teeProbes.append(TeeProbeHit(frameIndex: frameIdx, point: pt, confidence: conf))
+                        }
                     }
                 }
             }
 
+            if grays.count % 30 == 0 {
+                ciContext.clearCaches()
+            }
             if grays.count % 10 == 0 {
                 let pct = 0.05 + 0.30 * min(1.0, Double(grays.count) / Double(expectedFrames))
                 progress(pct, "Decoding & stabilizing (\(grays.count) frames)...")
@@ -464,12 +484,68 @@ final class ShotAnalyzer {
 
         return StreamExtraction(
             grays: grays,
-            jpegs: jpegs,
             offsets: offsets,
+            teeProbes: teeProbes,
             fps: effectiveFps,
             width: origW,
             height: origH
         )
+    }
+
+    /// Streams upright 640px CGImages sequentially during Stage 1/2 without storing frames in RAM.
+    private final class FlightFrameReader {
+        private let reader: AVAssetReader
+        private let output: AVAssetReaderTrackOutput
+        private let preferredTransform: CGAffineTransform
+        private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        private var currentFrameIndex: Int
+
+        init(url: URL, startFrame: Int, fps: Double) throws {
+            let asset = AVAsset(url: url)
+            guard let track = asset.tracks(withMediaType: .video).first else {
+                throw NSError(domain: "FlightFrameReader", code: 1, userInfo: nil)
+            }
+            let r = try AVAssetReader(asset: asset)
+            let out = AVAssetReaderTrackOutput(
+                track: track,
+                outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            )
+            r.add(out)
+            let startSec = Double(max(0, startFrame)) / max(1.0, fps)
+            r.timeRange = CMTimeRange(
+                start: CMTime(seconds: startSec, preferredTimescale: 600),
+                duration: .positiveInfinity
+            )
+            r.startReading()
+            self.reader = r
+            self.output = out
+            self.preferredTransform = track.preferredTransform
+            self.currentFrameIndex = max(0, startFrame)
+        }
+
+        func nextFrame(targetFrame: Int) -> CGImage? {
+            var result: CGImage?
+            while currentFrameIndex <= targetFrame {
+                guard let sample = output.copyNextSampleBuffer() else { break }
+                let isTarget = currentFrameIndex == targetFrame
+                currentFrameIndex += 1
+                if isTarget {
+                    autoreleasepool {
+                        guard let pb = CMSampleBufferGetImageBuffer(sample) else { return }
+                        let norm = VideoOrientation.uprightImage(from: pb, preferredTransform: preferredTransform)
+                        let ext = norm.extent
+                        guard ext.width > 1, ext.height > 1 else { return }
+                        let scale = min(1.0, 640.0 / ext.width)
+                        let scaled = norm.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                        result = ciContext.createCGImage(scaled, from: scaled.extent)
+                    }
+                    if targetFrame % 30 == 0 {
+                        ciContext.clearCaches()
+                    }
+                }
+            }
+            return result
+        }
     }
 
     private struct LumaBuffer {
@@ -508,10 +584,15 @@ final class ShotAnalyzer {
     private func patchMax(_ gray: LumaBuffer, normPt: CGPoint, radius: Int = 4) -> Float {
         let cx = Int((normPt.x * CGFloat(gray.width)).rounded())
         let cy = Int((normPt.y * CGFloat(gray.height)).rounded())
+        let y1 = max(0, cy - radius)
+        let y2 = min(gray.height - 1, cy + radius)
+        let x1 = max(0, cx - radius)
+        let x2 = min(gray.width - 1, cx + radius)
+        guard y1 <= y2 && x1 <= x2 else { return 0 }
         var mx: UInt8 = 0
-        for y in max(0, cy - radius)...min(gray.height - 1, cy + radius) {
+        for y in y1...y2 {
             let row = y * gray.width
-            for x in max(0, cx - radius)...min(gray.width - 1, cx + radius) {
+            for x in x1...x2 {
                 if gray.data[row + x] > mx { mx = gray.data[row + x] }
             }
         }
@@ -525,15 +606,16 @@ final class ShotAnalyzer {
             early.append(patchMax(grays[t], normPt: CameraStabilizer.toFrame(worldNorm: worldPt, offset: offsets[t])))
         }
         var late: [Float] = []
-        for t in stride(from: max(Int(Double(n) * 0.80), n - 20), to: n - 1, by: 2) {
+        for t in stride(from: max(Int(Double(n) * 0.80), n - 20), to: max(0, n - 1), by: 2) {
             late.append(patchMax(grays[t], normPt: CameraStabilizer.toFrame(worldNorm: worldPt, offset: offsets[t])))
         }
-        guard !early.isEmpty else { return (4, 0) }
+        guard !early.isEmpty else { return (min(4, max(0, n - 2)), 0) }
         let earlyMed = early.sorted()[early.count / 2]
         let lateMed = late.isEmpty ? earlyMed : late.sorted()[late.count / 2]
         let drop = earlyMed - lateMed
         let thresh = earlyMed - max(12.0, drop * 0.45)
 
+        guard n > 12 else { return (max(0, min(4, n - 2)), drop) }
         var t0 = 4
         var goneStreak = 0
         for t in 4..<(n - 8) {
@@ -550,43 +632,35 @@ final class ShotAnalyzer {
     }
 
     private func findTeeAndImpact(
-        jpegs: [Data],
+        teeProbes: [TeeProbeHit],
         grays: [LumaBuffer],
         offsets: [CGPoint],
         isBrightSky: Bool,
         teeAnchorNorm: CGPoint?
     ) -> (CGPoint, Int, CGFloat) {
+        let n = grays.count
         if let anchor = teeAnchorNorm {
             let wPt = CameraStabilizer.toWorld(frameNorm: anchor, offset: offsets[0])
             let (t0, _) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
-            return (wPt, t0, 0.022)
+            return (wPt, max(0, min(max(0, n - 2), t0)), 0.022)
         }
-
-        let n = grays.count
-        let probeStep = max(1, n / 10)
-        var probes = Array(Set([0, 4, 8, 12, 20, 30] + stride(from: 0, to: n, by: probeStep).map { $0 }))
-        probes = probes.filter { $0 < jpegs.count }.sorted()
 
         var bestScore: Float = -1
         var bestWorld = CGPoint(x: 0.5, y: 0.78)
-        var bestT0 = max(2, min(n - 10, Int(Double(n) * 0.35)))
+        var bestT0 = max(2, min(max(2, n - 10), Int(Double(n) * 0.35)))
         var bestDrop: Float = 0
-        var bestDiam: CGFloat = 0.022
+        let bestDiam: CGFloat = 0.022
 
-        for t in probes {
-            let dets = runCoreML(on: jpegs[t], roiNorm: CGRect(x: 0.15, y: 0.50, width: 0.70, height: 0.45), minConf: 0.16)
-            for (pt, conf, _) in dets {
-                let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[t])
-                let (t0, drop) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
-                let centerBonus = Float(1.0 - min(1.0, abs(wPt.x - 0.52) / 0.38))
-                let score = drop + conf * 40.0 + centerBonus * 14.0
-                if (drop >= 14.0 || conf >= 0.25) && score > bestScore {
-                    bestScore = score
-                    bestWorld = wPt
-                    bestT0 = t0
-                    bestDrop = drop
-                    bestDiam = 0.022
-                }
+        for hit in teeProbes where hit.frameIndex < offsets.count {
+            let wPt = CameraStabilizer.toWorld(frameNorm: hit.point, offset: offsets[hit.frameIndex])
+            let (t0, drop) = findImpactFrame(grays: grays, offsets: offsets, worldPt: wPt)
+            let centerBonus = Float(1.0 - min(1.0, abs(wPt.x - 0.52) / 0.38))
+            let score = drop + hit.confidence * 40.0 + centerBonus * 14.0
+            if (drop >= 14.0 || hit.confidence >= 0.25) && score > bestScore {
+                bestScore = score
+                bestWorld = wPt
+                bestT0 = t0
+                bestDrop = drop
             }
         }
 
@@ -623,23 +697,25 @@ final class ShotAnalyzer {
             let scanEnd = bestDrop >= 35.0 ? min(n - 4, bestT0 + 12) : max(10, n - 4)
             var bestLaunch: Float = 0
             var motionT0: Int?
-            for t in scanStart..<scanEnd {
-                guard t > 0 && t + 1 < n else { continue }
-                let (pk1, w1) = corridorPeak(grays: grays, offsets: offsets, t: t, teeWorld: bestWorld)
-                if pk1 < 42.0 { continue }
-                let (pk2, w2) = corridorPeak(grays: grays, offsets: offsets, t: t + 1, teeWorld: bestWorld)
-                if pk2 < 42.0 { continue }
-                let dy = w2.y - w1.y
-                let dx = w2.x - w1.x
-                let r1 = hypot(w1.x - bestWorld.x, w1.y - bestWorld.y)
-                let r2 = hypot(w2.x - bestWorld.x, w2.y - bestWorld.y)
-                if dy < -0.012 && r2 > r1 + 0.01 && dx >= -0.02 {
-                    let (pk3, w3) = t + 2 < n ? corridorPeak(grays: grays, offsets: offsets, t: t + 2, teeWorld: bestWorld) : (0, .zero)
-                    let contBonus: Float = (pk3 >= 38.0 && w3.y < w2.y - 0.005) ? 60.0 : 0.0
-                    let score = pk1 + pk2 + contBonus
-                    if score > bestLaunch {
-                        bestLaunch = score
-                        motionT0 = max(0, t - 2)
+            if scanStart < scanEnd {
+                for t in scanStart..<scanEnd {
+                    guard t > 0 && t + 1 < n else { continue }
+                    let (pk1, w1) = corridorPeak(grays: grays, offsets: offsets, t: t, teeWorld: bestWorld)
+                    if pk1 < 42.0 { continue }
+                    let (pk2, w2) = corridorPeak(grays: grays, offsets: offsets, t: t + 1, teeWorld: bestWorld)
+                    if pk2 < 42.0 { continue }
+                    let dy = w2.y - w1.y
+                    let dx = w2.x - w1.x
+                    let r1 = hypot(w1.x - bestWorld.x, w1.y - bestWorld.y)
+                    let r2 = hypot(w2.x - bestWorld.x, w2.y - bestWorld.y)
+                    if dy < -0.012 && r2 > r1 + 0.01 && dx >= -0.02 {
+                        let (pk3, w3) = t + 2 < n ? corridorPeak(grays: grays, offsets: offsets, t: t + 2, teeWorld: bestWorld) : (0, .zero)
+                        let contBonus: Float = (pk3 >= 38.0 && w3.y < w2.y - 0.005) ? 60.0 : 0.0
+                        let score = pk1 + pk2 + contBonus
+                        if score > bestLaunch {
+                            bestLaunch = score
+                            motionT0 = max(0, t - 2)
+                        }
                     }
                 }
             }
@@ -648,6 +724,7 @@ final class ShotAnalyzer {
             }
         }
 
+        bestT0 = max(0, min(max(0, n - 2), bestT0))
         return (bestWorld, bestT0, bestDiam)
     }
 
@@ -694,8 +771,8 @@ final class ShotAnalyzer {
         return (bestDiff, CameraStabilizer.toWorld(frameNorm: fPt, offset: offsets[t]))
     }
 
-    private func runCoreML(on jpegData: Data?, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
-        guard let vnModel, let jpegData, !jpegData.isEmpty else { return [] }
+    private func runCoreML(onCGImage cgImage: CGImage?, roiNorm: CGRect, minConf: Float) -> [(CGPoint, Float, TrackSource)] {
+        guard let vnModel, let cgImage else { return [] }
         guard !roiNorm.isNull, !roiNorm.isEmpty, roiNorm.width > 0.001, roiNorm.height > 0.001 else { return [] }
 
         let visionROI = CGRect(
@@ -711,7 +788,7 @@ final class ShotAnalyzer {
             // Use .scaleFill so ROI coordinates map 1:1 with zero letterbox shift
             req.imageCropAndScaleOption = .scaleFill
             req.regionOfInterest = visionROI
-            let handler = VNImageRequestHandler(data: jpegData, orientation: .up, options: [:])
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
             do {
                 try handler.perform([req])
                 if let results = req.results as? [VNRecognizedObjectObservation], !results.isEmpty {
@@ -737,101 +814,111 @@ final class ShotAnalyzer {
         let shape = arr.shape.map { $0.intValue }
         guard shape.count >= 2 else { return [] }
 
-        let isFloat32 = arr.dataType == .float32
-        let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
-
-        // Case A: End-to-end YOLO26n output [1, N, 6] or [N, 6] where each row is [x1, y1, x2, y2, conf, class_id]
-        let lastDim = shape.last ?? 0
-        let secondLast = shape.count >= 2 ? shape[shape.count - 2] : 0
-        if lastDim == 6 && secondLast > 0 {
-            let sR = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
-            let sC = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
-            func rowVal(_ r: Int, _ c: Int) -> Float {
-                if isFloat32 { return ptr[r * sR + c * sC] }
-                return arr[r * sR + c * sC].floatValue
-            }
-
-            // Auto-detect normalized [0..1] vs pixel-space [0..640] coordinates
-            var maxCoord: Float = 0
-            for r in 0..<min(secondLast, 50) {
-                let conf = rowVal(r, 4)
-                if conf >= minConf {
-                    maxCoord = max(maxCoord, rowVal(r, 2), rowVal(r, 3))
+        // Stride-safe, bounds-checked byte reader (fixes ANE Float16 padded-stride NSRangeException!)
+        let dataType = arr.dataType
+        return arr.withUnsafeBytes { rawBuf in
+            func readElement(at flatOffset: Int) -> Float {
+                switch dataType {
+                case .float32:
+                    let byteOff = flatOffset * 4
+                    guard byteOff >= 0 && byteOff + 4 <= rawBuf.count else { return 0 }
+                    return rawBuf.loadUnaligned(fromByteOffset: byteOff, as: Float.self)
+                case .float16:
+                    let byteOff = flatOffset * 2
+                    guard byteOff >= 0 && byteOff + 2 <= rawBuf.count else { return 0 }
+                    return Float(rawBuf.loadUnaligned(fromByteOffset: byteOff, as: Float16.self))
+                case .double:
+                    let byteOff = flatOffset * 8
+                    guard byteOff >= 0 && byteOff + 8 <= rawBuf.count else { return 0 }
+                    return Float(rawBuf.loadUnaligned(fromByteOffset: byteOff, as: Double.self))
+                default:
+                    return 0
                 }
             }
-            let normDiv: CGFloat = maxCoord > 2.0 ? 640.0 : 1.0
 
-            var dets: [(CGPoint, Float, TrackSource)] = []
-            for r in 0..<secondLast {
-                let conf = rowVal(r, 4)
+            // Case A: End-to-end YOLO26n output [1, N, 6] or [N, 6] where each row is [x1, y1, x2, y2, conf, class_id]
+            let lastDim = shape.last ?? 0
+            let secondLast = shape.count >= 2 ? shape[shape.count - 2] : 0
+            if lastDim == 6 && secondLast > 0 {
+                let sR = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
+                let sC = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
+
+                var maxCoord: Float = 0
+                for r in 0..<min(secondLast, 50) {
+                    let conf = readElement(at: r * sR + 4 * sC)
+                    if conf >= minConf {
+                        maxCoord = max(maxCoord, readElement(at: r * sR + 2 * sC), readElement(at: r * sR + 3 * sC))
+                    }
+                }
+                let normDiv: CGFloat = maxCoord > 2.0 ? 640.0 : 1.0
+
+                var dets: [(CGPoint, Float, TrackSource)] = []
+                for r in 0..<secondLast {
+                    let conf = readElement(at: r * sR + 4 * sC)
+                    if conf < minConf { continue }
+                    let x1 = CGFloat(readElement(at: r * sR + 0 * sC)) / normDiv
+                    let y1 = CGFloat(readElement(at: r * sR + 1 * sC)) / normDiv
+                    let x2 = CGFloat(readElement(at: r * sR + 2 * sC)) / normDiv
+                    let y2 = CGFloat(readElement(at: r * sR + 3 * sC)) / normDiv
+                    let bw = x2 - x1
+                    let bh = y2 - y1
+                    if bw <= 0 || bh <= 0 || max(bw, bh) > 0.16 { continue }
+                    let midX = (x1 + x2) * 0.5
+                    let midY = (y1 + y2) * 0.5
+                    let fx = roiNorm.origin.x + midX * roiNorm.width
+                    let fy = roiNorm.origin.y + midY * roiNorm.height
+                    dets.append((CGPoint(x: fx, y: fy), conf, .coreml))
+                }
+                return dets.sorted { $0.1 > $1.1 }
+            }
+
+            // Case B: Classic YOLO [1, 5, N] or [5, N] where channels are [cx, cy, w, h, conf] in 640x640 pixel space
+            let channels = shape.count == 3 ? shape[1] : shape[0]
+            let anchors = shape.count == 3 ? shape[2] : shape[1]
+            guard channels >= 5, anchors > 0 else { return [] }
+
+            let sC = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
+            let sA = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
+
+            var cands: [(CGRect, Float)] = []
+            for a in 0..<anchors {
+                let conf = readElement(at: 4 * sC + a * sA)
                 if conf < minConf { continue }
-                let x1 = CGFloat(rowVal(r, 0)) / normDiv
-                let y1 = CGFloat(rowVal(r, 1)) / normDiv
-                let x2 = CGFloat(rowVal(r, 2)) / normDiv
-                let y2 = CGFloat(rowVal(r, 3)) / normDiv
-                let bw = x2 - x1
-                let bh = y2 - y1
-                if bw <= 0 || bh <= 0 || max(bw, bh) > 0.16 { continue }
-                let midX = (x1 + x2) * 0.5
-                let midY = (y1 + y2) * 0.5
-                let fx = roiNorm.origin.x + midX * roiNorm.width
-                let fy = roiNorm.origin.y + midY * roiNorm.height
-                dets.append((CGPoint(x: fx, y: fy), conf, .coreml))
+                let cx = CGFloat(readElement(at: 0 * sC + a * sA)) / 640.0
+                let cy = CGFloat(readElement(at: 1 * sC + a * sA)) / 640.0
+                let bw = CGFloat(readElement(at: 2 * sC + a * sA)) / 640.0
+                let bh = CGFloat(readElement(at: 3 * sC + a * sA)) / 640.0
+                if max(bw, bh) > 0.16 || bw <= 0 || bh <= 0 { continue }
+                let rect = CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh)
+                cands.append((rect, conf))
             }
-            return dets.sorted { $0.1 > $1.1 }
-        }
+            guard !cands.isEmpty else { return [] }
 
-        // Case B: Classic YOLO [1, 5, N] or [5, N] where channels are [cx, cy, w, h, conf] in 640x640 pixel space
-        let channels = shape.count == 3 ? shape[1] : shape[0]
-        let anchors = shape.count == 3 ? shape[2] : shape[1]
-        guard channels >= 5, anchors > 0 else { return [] }
-
-        let sC = shape.count == 3 ? arr.strides[1].intValue : arr.strides[0].intValue
-        let sA = shape.count == 3 ? arr.strides[2].intValue : arr.strides[1].intValue
-
-        func val(_ c: Int, _ a: Int) -> Float {
-            if isFloat32 { return ptr[c * sC + a * sA] }
-            return arr[c * sC + a * sA].floatValue
-        }
-
-        var cands: [(CGRect, Float)] = []
-        for a in 0..<anchors {
-            let conf = val(4, a)
-            if conf < minConf { continue }
-            let cx = CGFloat(val(0, a)) / 640.0
-            let cy = CGFloat(val(1, a)) / 640.0
-            let bw = CGFloat(val(2, a)) / 640.0
-            let bh = CGFloat(val(3, a)) / 640.0
-            if max(bw, bh) > 0.16 || bw <= 0 || bh <= 0 { continue }
-            let rect = CGRect(x: cx - bw * 0.5, y: cy - bh * 0.5, width: bw, height: bh)
-            cands.append((rect, conf))
-        }
-        guard !cands.isEmpty else { return [] }
-
-        // Greedy NMS (IoU threshold 0.45)
-        cands.sort { $0.1 > $1.1 }
-        var kept: [(CGRect, Float)] = []
-        for c in cands.prefix(64) {
-            let overlaps = kept.contains { k in
-                let inter = k.0.intersection(c.0)
-                if inter.isNull || inter.isEmpty { return false }
-                let ia = inter.width * inter.height
-                let ua = k.0.width * k.0.height + c.0.width * c.0.height - ia
-                return ua > 0 && (ia / ua) > 0.45
+            // Greedy NMS (IoU threshold 0.45)
+            cands.sort { $0.1 > $1.1 }
+            var kept: [(CGRect, Float)] = []
+            for c in cands.prefix(64) {
+                let overlaps = kept.contains { k in
+                    let inter = k.0.intersection(c.0)
+                    if inter.isNull || inter.isEmpty { return false }
+                    let ia = inter.width * inter.height
+                    let ua = k.0.width * k.0.height + c.0.width * c.0.height - ia
+                    return ua > 0 && (ia / ua) > 0.45
+                }
+                if !overlaps { kept.append(c) }
             }
-            if !overlaps { kept.append(c) }
-        }
 
-        // Map ROI-relative coordinates back to full-frame normalized top-left coords
-        return kept.map { rect, conf in
-            let fx = roiNorm.origin.x + rect.midX * roiNorm.width
-            let fy = roiNorm.origin.y + rect.midY * roiNorm.height
-            return (CGPoint(x: fx, y: fy), conf, .coreml)
+            // Map ROI-relative coordinates back to full-frame normalized top-left coords
+            return kept.map { rect, conf in
+                let fx = roiNorm.origin.x + rect.midX * roiNorm.width
+                let fy = roiNorm.origin.y + rect.midY * roiNorm.height
+                return (CGPoint(x: fx, y: fy), conf, .coreml)
+            }
         }
     }
 
     private func getCandidates(
-        jpegData: Data?,
+        cgImage: CGImage?,
         grays: [LumaBuffer],
         t: Int,
         offsets: [CGPoint],
@@ -845,7 +932,7 @@ final class ShotAnalyzer {
         var out: [(CGPoint, Float, TrackSource)] = []
 
         // 1) CoreML ROI detections
-        for (pt, conf, src) in runCoreML(on: jpegData, roiNorm: roiNorm, minConf: 0.04) {
+        for (pt, conf, src) in runCoreML(onCGImage: cgImage, roiNorm: roiNorm, minConf: 0.04) {
             let wPt = CameraStabilizer.toWorld(frameNorm: pt, offset: offsets[t])
             out.append((wPt, conf, src))
         }
@@ -919,8 +1006,11 @@ final class ShotAnalyzer {
             let span = max(1, b.frameIndex - a.frameIndex)
             for f in a.frameIndex...min(endFrame, b.frameIndex) {
                 let u = Double(f - a.frameIndex) / Double(span)
-                wx[f - t0] = a.worldX + (b.worldX - a.worldX) * u
-                wy[f - t0] = a.worldY + (b.worldY - a.worldY) * u
+                let idx = f - t0
+                if idx >= 0 && idx < len {
+                    wx[idx] = a.worldX + (b.worldX - a.worldX) * u
+                    wy[idx] = a.worldY + (b.worldY - a.worldY) * u
+                }
             }
         }
         for _ in 0..<4 {
