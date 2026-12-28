@@ -173,16 +173,35 @@ final class ShotTracerExporter {
             ctx.setStrokeColor(UIColor.white.cgColor)
             ctx.setLineWidth(max(1.5, baseWidth * 0.35))
             ctx.strokePath()
+
+            // Live crisp tracking circle around the active tracked ball center
+            let headPt = CameraStabilizer.toFrame(worldNorm: analysis.curveWorldPoints[upto - 1], offset: offset)
+            let hc = CGPoint(x: headPt.x * CGFloat(width), y: headPt.y * CGFloat(height))
+            let ballR = max(9.0, CGFloat(width) * 0.018)
+            ctx.setStrokeColor(UIColor.white.cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: CGRect(x: hc.x - (ballR + 2), y: hc.y - (ballR + 2), width: (ballR + 2) * 2, height: (ballR + 2) * 2))
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: CGRect(x: hc.x - ballR, y: hc.y - ballR, width: ballR * 2, height: ballR * 2))
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fillEllipse(in: CGRect(x: hc.x - 3, y: hc.y - 3, width: 6, height: 6))
+
+            if showBoxes && frameIdx > analysis.impactFrame {
+                let roiR = max(24.0, CGFloat(max(0.11, 4.0 * analysis.teeDiameterNorm)) * CGFloat(width) * 0.5)
+                ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.55).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.strokeEllipse(in: CGRect(x: hc.x - roiR, y: hc.y - roiR, width: roiR * 2, height: roiR * 2))
+            }
         }
 
         if showBoxes {
             for det in analysis.detections where det.frameIndex <= frameIdx {
                 let fPt = CameraStabilizer.toFrame(worldNorm: CGPoint(x: det.worldX, y: det.worldY), offset: offset)
-                let rect = CGRect(x: fPt.x * CGFloat(width) - 7, y: fPt.y * CGFloat(height) - 7, width: 14, height: 14)
                 let boxColor: UIColor = det.source == .tee ? .systemCyan : (det.source == .coreml ? .systemGreen : .systemYellow)
                 ctx.setStrokeColor(boxColor.cgColor)
                 ctx.setLineWidth(1.5)
-                ctx.stroke(rect)
+                ctx.strokeEllipse(in: CGRect(x: fPt.x * CGFloat(width) - 5, y: fPt.y * CGFloat(height) - 5, width: 10, height: 10))
             }
         }
 

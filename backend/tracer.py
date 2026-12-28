@@ -312,6 +312,10 @@ def _find_vanished_tee_dot(
     return None
 
 
+def _m3(m: np.ndarray) -> np.ndarray:
+    return np.vstack([m, [0.0, 0.0, 1.0]])
+
+
 def _find_tee_and_impact(
     frames: list[np.ndarray],
     grays: list[np.ndarray],
@@ -321,56 +325,167 @@ def _find_tee_and_impact(
     w: int,
     h: int,
     tee_norm: tuple[float, float] | None,
-) -> tuple[float, float, int]:
-    """Locate the struck ball on the tee (world coords) and departure frame t0."""
+) -> tuple[float, float, int, float]:
+    """Locate the struck ball on the tee (world coords), motion-triggered impact t0, and baseline diameter D."""
     n = len(frames)
     if tee_norm is not None:
         wx, wy = _to_world(cum_m, 0, tee_norm[0] * w, tee_norm[1] * h)
         t0, _ = _find_impact_frame(grays, inv_m, wx, wy, n)
-        return wx, wy, t0
+        return wx, wy, t0, 0.022
 
-    # Auto-detect via YOLO on early frames + lower-half crop, rejecting stationary tray balls
-    candidates: list[tuple[float, float, float, float]] = []
-    probe_frames = [t for t in (0, 4, 8, 12, 20, 30) if t < n]
+    # 1) Lower-half tee ball discovery (y in [0.50, 0.95]), measuring ball diameter D
+    candidates: list[tuple[float, float, float, float, int]] = []
+    step = max(1, n // 12)
+    probe_frames = sorted(set([0, 4, 8, 12, 20, 30] + list(range(0, n, step))))
+    probe_frames = [t for t in probe_frames if t < n]
     for t in probe_frames:
-        # Full frame (wide tee zone)
+        # Full frame (lower half)
         for cx, cy, bw, bh, conf in detector.detect(frames[t], conf_thresh=0.18):
-            if 0.50 * h <= cy <= 0.94 * h and 0.15 * w <= cx <= 0.85 * w:
+            if 0.50 * h <= cy <= 0.95 * h and 0.15 * w <= cx <= 0.85 * w:
                 wx, wy = _to_world(cum_m, t, cx, cy)
-                candidates.append((wx, wy, conf, t))
+                diam = max(bw / w, bh / h)
+                candidates.append((wx, wy, conf, diam, t))
 
-        # Bottom-center zoomed crop for small tee balls
-        cy1, cy2 = int(h * 0.50), int(h * 0.92)
-        cx1, cx2 = int(w * 0.25), int(w * 0.75)
-        crop = frames[t][cy1:cy2, cx1:cx2]
-        for lx, ly, bw, bh, conf in detector.detect(crop, conf_thresh=0.15):
-            wx, wy = _to_world(cum_m, t, cx1 + lx, cy1 + ly)
-            candidates.append((wx, wy, conf, t))
+        # Bottom-center zoomed crop for tiny tee balls
+        if t in (0, 4, 8, 12, 20, 30):
+            cy1, cy2 = int(h * 0.50), int(h * 0.94)
+            cx1, cx2 = int(w * 0.18), int(w * 0.82)
+            crop = frames[t][cy1:cy2, cx1:cx2]
+            for lx, ly, bw, bh, conf in detector.detect(crop, conf_thresh=0.16):
+                wx, wy = _to_world(cum_m, t, cx1 + lx, cy1 + ly)
+                diam = max(bw / w, bh / h)
+                candidates.append((wx, wy, conf, diam, t))
 
-    # Deduplicate world-space candidates and score by early-vs-late disappearance (tray-ball filter)
-    clusters: list[tuple[float, float, float]] = []
-    for wx, wy, conf, _ in candidates:
-        if any(np.hypot(wx - ex, wy - ey) < 18.0 for ex, ey, _ in clusters):
+    # Deduplicate world-space clusters, keeping hit count (static tee ball appears repeatedly) & max conf
+    clusters: list[dict[str, Any]] = []
+    for wx, wy, conf, diam, t in candidates:
+        matched = None
+        for cl in clusters:
+            if np.hypot(wx - cl["wx"], wy - cl["wy"]) < max(24.0, w * 0.045):
+                matched = cl
+                break
+        if matched is None:
+            clusters.append({
+                "wx": wx,
+                "wy": wy,
+                "conf_sum": conf,
+                "max_conf": conf,
+                "diam": diam,
+                "count": 1,
+                "times": [t],
+            })
+        else:
+            cnt = matched["count"]
+            matched["wx"] = (matched["wx"] * cnt + wx) / (cnt + 1)
+            matched["wy"] = (matched["wy"] * cnt + wy) / (cnt + 1)
+            matched["conf_sum"] += conf
+            matched["max_conf"] = max(matched["max_conf"], conf)
+            matched["diam"] = max(matched["diam"], diam)
+            matched["count"] = cnt + 1
+            matched["times"].append(t)
+
+    # Filter out edge tray/bucket balls (prefer balls near the stance/center AND that actually disappear or launch)
+    best_tee: tuple[float, float, int, float, float, float] | None = None
+    for cl in clusters:
+        wx, wy = cl["wx"], cl["wy"]
+        diam = max(0.014, min(0.06, float(cl["diam"])))
+        t0_drop, drop = _find_impact_frame(grays, inv_m, wx, wy, n)
+        center_bonus = 1.0 - min(1.0, abs(wx - 0.52 * w) / (0.38 * w))
+        # Reject stationary tray balls only if no drop AND far from center
+        if drop < 14.0 and cl["count"] < 2:
             continue
-        t0_c, drop = _find_impact_frame(grays, inv_m, wx, wy, n)
-        # Prefer balls that actually leave (drop >= 14), penalize persistent tray balls
-        center_bonus = 1.0 - min(1.0, abs(wx - 0.5 * w) / (0.35 * w))
-        score = drop + conf * 35.0 + center_bonus * 12.0
-        if drop >= 14.0:
-            clusters.append((wx, wy, score))
+        score = drop + cl["max_conf"] * 40.0 + min(cl["count"], 6) * 8.0 + center_bonus * 16.0
+        if best_tee is None or score > best_tee[5]:
+            best_tee = (wx, wy, t0_drop, diam, drop, score)
 
-    if clusters:
-        clusters.sort(key=lambda c: c[2], reverse=True)
-        best_wx, best_wy, _ = clusters[0]
-        t0, _ = _find_impact_frame(grays, inv_m, best_wx, best_wy, n)
-        return best_wx, best_wy, t0
+    if best_tee is None:
+        vanished = _find_vanished_tee_dot(grays, cum_m, inv_m, w, h, n)
+        if vanished is not None:
+            return vanished[0], vanished[1], vanished[2], 0.022
+        return float(w * 0.50), float(h * 0.74), max(2, min(n - 10, int(n * 0.35))), 0.022
 
-    vanished = _find_vanished_tee_dot(grays, cum_m, inv_m, w, h, n)
-    if vanished is not None:
-        return vanished[0], vanished[1], vanished[2]
+    tee_wx, tee_wy, t0_drop, tee_diam, tee_drop, _ = best_tee
 
-    # Last-resort fallback: bottom-center mat region
-    return float(w * 0.50), float(h * 0.74), max(2, min(n - 10, int(n * 0.35)))
+    # 2) Motion-triggered impact refinement (works on BOTH dark grass & bright white rubber tees!)
+    # Check upward launch corridor right of the golfer (x in [tee_x - 0.04w, tee_x + 0.30w], y in [tee_y - 0.28h, tee_y - 0.04h])
+    def _corridor_peak(t: int) -> tuple[float, float, float]:
+        tx, ty = _to_frame(inv_m, t, tee_wx, tee_wy)
+        x1 = max(0, int(tx - 0.04 * w))
+        x2 = min(w, int(tx + 0.30 * w))
+        y1 = max(0, int(ty - 0.28 * h))
+        y2 = min(h, int(ty - 0.04 * h))
+        if x2 - x1 < 16 or y2 - y1 < 16 or t <= 0 or t >= n - 1:
+            return 0.0, 0.0, 0.0
+        m_prev = _m3(inv_m[t]) @ _m3(cum_m[t - 1])
+        m_next = _m3(inv_m[t]) @ _m3(cum_m[t + 1])
+        shift_crop = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
+        gp = cv2.warpAffine(grays[t - 1], (shift_crop @ m_prev)[:2], (x2 - x1, y2 - y1), flags=cv2.INTER_LINEAR).astype(np.float32)
+        gn = cv2.warpAffine(grays[t + 1], (shift_crop @ m_next)[:2], (x2 - x1, y2 - y1), flags=cv2.INTER_LINEAR).astype(np.float32)
+        gc = grays[t][y1:y2, x1:x2].astype(np.float32)
+        diff = np.maximum(0.0, gc - np.maximum(gp, gn))
+        mask = ((diff >= 32.0) & (gc >= 150.0)).astype(np.uint8) * 255
+        nl, lb, st, ct = cv2.connectedComponentsWithStats(mask)
+        best_pk, bx, by = 0.0, 0.0, 0.0
+        for k in range(1, nl):
+            area = int(st[k, cv2.CC_STAT_AREA])
+            if area < 4 or area > 700:
+                continue
+            pk = float(diff[lb == k].max())
+            if pk > best_pk:
+                best_pk = pk
+                bx = x1 + float(ct[k][0])
+                by = y1 + float(ct[k][1])
+        if best_pk <= 0.0:
+            return 0.0, 0.0, 0.0
+        bwx, bwy = _to_world(cum_m, t, bx, by)
+        return best_pk, bwx, bwy
+
+    # Confirm exact departure frame t0 where a real moving ball launches up-and-out (consecutive upward frames)
+    motion_t0: int | None = None
+    best_launch_score = 0.0
+    # Scan near t0_drop when tee disappearance is strong (prevents practice-swing false triggers),
+    # otherwise scan the full clip (white rubber tees stay bright after impact!)
+    scan_start = max(4, t0_drop - 12) if tee_drop >= 35.0 else 4
+    scan_end = min(n - 4, t0_drop + 12) if tee_drop >= 35.0 else max(10, n - 4)
+    sky_patch = grays[0][int(h * 0.05) : int(h * 0.35), :]
+    is_bright_sky = float(np.mean(sky_patch)) >= 160.0 if sky_patch.size > 0 else False
+    if not is_bright_sky:
+        for t in range(scan_start, scan_end):
+            pk1, wx1, wy1 = _corridor_peak(t)
+            if pk1 < 45.0:
+                continue
+            pk2, wx2, wy2 = _corridor_peak(t + 1)
+            if pk2 < 45.0:
+                continue
+            dy = wy2 - wy1
+            dx = wx2 - wx1
+            r1 = float(np.hypot(wx1 - tee_wx, wy1 - tee_wy))
+            r2 = float(np.hypot(wx2 - tee_wx, wy2 - tee_wy))
+            # Must move upward & farther from tee with consistent outward direction (blocks clubhead waggle!)
+            if dy < -0.012 * h and r2 > r1 + 0.01 * h and dx >= -0.02 * w:
+                # Prefer frames where the tee ball itself changed/disappeared OR near drop frame
+                prox_bonus = 25.0 if abs(t - t0_drop) <= 20 else 0.0
+                # Check if ball stays absent from tee afterward (real strike vs backswing)
+                tx0, ty0 = _to_frame(inv_m, t, tee_wx, tee_wy)
+                t_pre = np.median([_patch_max(grays[k], *_to_frame(inv_m, k, tee_wx, tee_wy), r=4) for k in range(max(0, t - 10), t, 2)])
+                t_post = np.median([_patch_max(grays[k], *_to_frame(inv_m, k, tee_wx, tee_wy), r=4) for k in range(t + 1, min(n, t + 12), 2)])
+                tee_change = abs(float(t_pre) - float(t_post))
+                # Also verify a 3rd frame continues smoothly (high-confidence ball flight!)
+                pk3, wx3, wy3 = _corridor_peak(t + 2)
+                cont_bonus = 0.0
+                if pk3 >= 40.0 and wy3 < wy2 - 0.005 * h and np.hypot(wx3 - wx2, wy3 - wy2) > 0.008 * h:
+                    cont_bonus = 60.0
+                launch_score = pk1 + pk2 + cont_bonus + prox_bonus + tee_change * 0.5
+                if launch_score > best_launch_score:
+                    best_launch_score = launch_score
+                    # Step back 1-2 frames toward tee to anchor exact impact moment
+                    cand_t0 = max(0, t - 2)
+                    motion_t0 = cand_t0
+
+    if motion_t0 is not None and best_launch_score >= 165.0:
+        return tee_wx, tee_wy, motion_t0, tee_diam
+
+    return tee_wx, tee_wy, t0_drop, tee_diam
 
 
 def _temporal_peak_in_roi(
@@ -486,7 +601,7 @@ def trace_video(
     if progress_cb:
         progress_cb(30, "Locating ball on tee...")
 
-    tee_wx, tee_wy, t0 = _find_tee_and_impact(frames, grays, cum_m, inv_m, detector, w, h, tee_norm)
+    tee_wx, tee_wy, t0, tee_diam = _find_tee_and_impact(frames, grays, cum_m, inv_m, detector, w, h, tee_norm)
 
     if progress_cb:
         progress_cb(45, "Tracking ball flight...")
@@ -518,22 +633,19 @@ def trace_video(
 
         # 1) YOLO in ROI
         crop_bgr = frames[t_idx][y1:y2, x1:x2]
-        for lx, ly, bw, bh, conf in detector.detect(crop_bgr, conf_thresh=0.04):
+        for lx, ly, bw, bh, conf in detector.detect(crop_bgr, conf_thresh=0.05):
             if max(bw / w, bh / h) > 0.12:
                 continue
             cwx, cwy = _to_world(cum_m, t_idx, x1 + lx, y1 + ly)
             out.append((cwx / w, cwy / h, conf, "yolo"))
 
-        # 2) Stabilized 3-frame Top-Hat blobs in ROI
+        # 2) Full-affine stabilized 3-frame temporal blobs in ROI (zero handheld-pan grass streaks!)
         if 0 < t_idx < n - 1:
-            swx, swy = _to_world(cum_m, t_idx, (x1 + x2) * 0.5, (y1 + y2) * 0.5)
+            shift_crop = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
 
             def _warp_roi(src_t: int) -> np.ndarray:
-                sx, sy = _to_frame(inv_m, src_t, swx, swy)
-                dx = sx - (x1 + x2) * 0.5
-                dy = sy - (y1 + y2) * 0.5
-                m = np.array([[1.0, 0.0, -(x1 + dx)], [0.0, 1.0, -(y1 + dy)]], dtype=np.float32)
-                return cv2.warpAffine(grays[src_t], m, (x2 - x1, y2 - y1), flags=cv2.INTER_LINEAR).astype(np.float32)
+                m_warp = shift_crop @ _m3(inv_m[t_idx]) @ _m3(cum_m[src_t])
+                return cv2.warpAffine(grays[src_t], m_warp[:2], (x2 - x1, y2 - y1), flags=cv2.INTER_LINEAR).astype(np.float32)
 
             curr_p = grays[t_idx][y1:y2, x1:x2].astype(np.float32)
             prev_p = _warp_roi(t_idx - 1)
@@ -546,98 +658,126 @@ def trace_video(
                 bmask = ((diff_p >= min_diff) & (curr_p >= min_lum)).astype(np.uint8) * 255
 
             num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(bmask)
-            max_area = 500 if allow_streak else 95
-            max_asp = 11.0 if allow_streak else 3.5
+            max_area = 650 if allow_streak else 140
+            max_asp = 11.0 if allow_streak else 4.0
             for k in range(1, num_l):
                 area = int(stats[k, cv2.CC_STAT_AREA])
                 bw_c = int(stats[k, cv2.CC_STAT_WIDTH])
                 bh_c = int(stats[k, cv2.CC_STAT_HEIGHT])
                 asp = max(bw_c, bh_c) / max(1, min(bw_c, bh_c))
-                if area < 2 or area > max_area or asp > max_asp:
+                if area < 3 or area > max_area or asp > max_asp:
                     continue
                 bx = x1 + float(centroids[k][0])
                 by = y1 + float(centroids[k][1])
                 peak = float(diff_p[labels == k].max())
                 bwx, bwy = _to_world(cum_m, t_idx, bx, by)
-                out.append((bwx / w, bwy / h, min(0.95, peak / 80.0), "tophat"))
+                # Normalize peak brightness diff cleanly into [0, 1.0]
+                out.append((bwx / w, bwy / h, min(1.0, peak / 110.0), "tophat"))
 
         return out
 
     tee_wx_n, tee_wy_n = tee_wx / w, tee_wy / h
     cur_wx, cur_wy = tee_wx_n, tee_wy_n
     vx, vy = 0.0, 0.0
-    gravity = 0.0015
+    gravity = 0.0012
     prev_r = 0.0
     det_norm: list[tuple[int, float, float, str]] = [(t0, tee_wx_n, tee_wy_n, "tee")]
+    search_radii_norm: list[tuple[int, float]] = []
 
-    # Stage 1: Launch Window (first ~0.45s from t0)
-    for t in range(t0 + 1, n):
-        dt_sec = (t - t0) / fps
-        if dt_sec > 0.45:
-            break
+    # Stage 1: Launch Window (wider educated-guess ROI for the fast first ~10-15 frames / 0.45s)
+    launch_frames = min(15, max(10, int(round(fps * 0.45))))
+    for t in range(t0 + 1, min(n, t0 + launch_frames + 1)):
+        dt_frames = t - t0
         tx_px, ty_px = _to_frame(inv_m, t, cur_wx * w, cur_wy * h)
         tx_cur, ty_cur = tx_px / w, ty_px / h
         if len(det_norm) == 1:
+            # Educated guess upward launch corridor (blocks golfer/clubhead far left, covers straight & push shots)
             roi = (
-                max(0.0, tx_cur - 0.10),
-                max(0.0, ty_cur - 0.28),
-                0.36,
-                0.26,
+                max(0.0, tx_cur - 0.09),
+                max(0.0, ty_cur - 0.30),
+                0.42,
+                0.28,
             )
+            search_radii_norm.append((t, 0.14))
         else:
-            p_px, p_py = _to_frame(inv_m, t, (cur_wx + vx) * w, (cur_wy + vy + 0.5 * gravity) * h)
-            roi = _make_roi(p_px / w, p_py / h, 0.26, 0.22)
+            # Push ROI ahead along current velocity vector
+            df_step = max(1, t - det_norm[-1][0])
+            pred_wx = cur_wx + vx * df_step
+            pred_wy = cur_wy + vy * df_step + 0.5 * gravity * (df_step ** 2)
+            p_px, p_py = _to_frame(inv_m, t, pred_wx * w, pred_wy * h)
+            roi_w = max(0.16, min(0.28, 6.0 * tee_diam))
+            roi = _make_roi(p_px / w, p_py / h, roi_w, roi_w * (w / h))
+            search_radii_norm.append((t, roi_w * 0.5))
 
-        cands = _get_roi_candidates(t, roi, allow_streak=(dt_sec <= 0.25))
+        cands = _get_roi_candidates(t, roi, allow_streak=(dt_frames <= 10))
         valid: list[tuple[float, float, float, str, float]] = []
         for cwx, cwy, score, src in cands:
-            if cwx < tee_wx_n - 0.06 or cwy >= cur_wy - 0.003:
+            if cwx < tee_wx_n - 0.06 or cwy >= cur_wy - 0.002:
                 continue
             r_tee = float(np.hypot(cwx - tee_wx_n, cwy - tee_wy_n))
-            if r_tee <= prev_r + 0.006:
+            if r_tee <= prev_r + 0.005:
                 continue
             if len(det_norm) == 1:
-                if r_tee < 0.02 or r_tee > 0.28:
+                if r_tee < 0.02 or r_tee > 0.30:
                     continue
-                rank = score + (0.4 if src == "yolo" else 0.0) - 1.5 * r_tee
+                # On the first airborne launch frame, require strong moving contrast (blocks dim arm/edge noise) or YOLO
+                if src == "tophat" and score < 0.35:
+                    continue
+                src_bonus = 0.35 if (src == "tophat" and score >= 0.55) else (0.30 if src == "yolo" else 0.0)
+                rank = score + src_bonus - 0.6 * r_tee
             else:
-                dist = float(np.hypot(cwx - (cur_wx + vx), cwy - (cur_wy + vy)))
-                if dist > 0.14:
+                df_step = max(1, t - det_norm[-1][0])
+                pred_x = cur_wx + vx * df_step
+                pred_y = cur_wy + vy * df_step + 0.5 * gravity * (df_step ** 2)
+                dist = float(np.hypot(cwx - pred_x, cwy - pred_y))
+                gate_l = 0.14 if len(det_norm) == 2 else 0.095
+                if dist > gate_l:
                     continue
-                rank = score + (0.4 if src == "yolo" else 0.0) + (1.0 - dist / 0.14)
+                src_bonus = 0.35 if (src == "tophat" and score >= 0.45) else (0.30 if src == "yolo" else 0.0)
+                rank = score + src_bonus + 1.0 * (1.0 - dist / gate_l)
             valid.append((cwx, cwy, score, src, rank))
 
         if valid:
             valid.sort(key=lambda x: x[4], reverse=True)
             bwx, bwy, _, bsrc, _ = valid[0]
             df = max(1, t - det_norm[-1][0])
-            vx = (bwx - cur_wx) / df
-            vy = (bwy - cur_wy) / df
+            new_vx = (bwx - cur_wx) / df
+            new_vy = (bwy - cur_wy) / df
+            if len(det_norm) == 1:
+                # Damp initial tee->first-blob jump to account for perspective foreshortening
+                vx, vy = new_vx * 0.60, new_vy * 0.60
+            elif len(det_norm) == 2:
+                vx, vy = new_vx * 0.85, new_vy * 0.85
+            else:
+                vx = 0.35 * vx + 0.65 * new_vx
+                vy = 0.35 * vy + 0.65 * new_vy
             cur_wx, cur_wy = bwx, bwy
             prev_r = float(np.hypot(cur_wx - tee_wx_n, cur_wy - tee_wy_n))
             det_norm.append((t, cur_wx, cur_wy, bsrc))
 
-    # Stage 2: Sliding-box follow all the way through the LAST frame of the video
-    # (carry/1st-bounce is detected separately so we never cut off late visible frames!)
+    # Stage 2: Tight velocity-pushed circular/square ROI (~4x D) following ALL the way to final frame
+    base_roi_diam = max(0.11, min(0.22, 4.0 * tee_diam))
     missed = 0
     if len(det_norm) >= 2:
         start_follow = det_norm[-1][0] + 1
         for t in range(start_follow, n):
-            vx *= 0.985
-            vy = vy * 0.985 + gravity
+            vx *= 0.96
+            vy = vy * 0.96 + gravity
             pred_wx = cur_wx + vx
             pred_wy = cur_wy + vy
             px_f, py_f = _to_frame(inv_m, t, pred_wx * w, pred_wy * h)
             px_n, py_n = px_f / w, py_f / h
 
-            # Keep ROI clamped inside visible frame so we continue checking until the very last frame
-            search_cx = max(0.08, min(0.92, px_n))
-            search_cy = max(0.08, min(0.92, py_n))
-            box_size = 0.25 if missed < 3 else (0.35 if missed < 10 else 0.45)
-            roi = _make_roi(search_cx, search_cy, box_size, box_size * (w / h))
+            # Keep ROI clamped inside visible frame so every single frame is checked
+            search_cx = max(0.05, min(0.95, px_n))
+            search_cy = max(0.05, min(0.95, py_n))
+            scale_mult = 1.0 if missed < 2 else (1.5 if missed < 6 else 2.0)
+            box_w = min(0.40, base_roi_diam * scale_mult)
+            roi = _make_roi(search_cx, search_cy, box_w, box_w * (w / h))
+            search_radii_norm.append((t, box_w * 0.5))
             cands = _get_roi_candidates(t, roi, allow_streak=False)
 
-            gate = 0.08 + min(missed, 16) * 0.015
+            gate = (0.065 if missed < 2 else 0.095) + min(missed, 12) * 0.014
             near = [
                 (cwx, cwy, score, src, float(np.hypot(cwx - pred_wx, cwy - pred_wy)))
                 for cwx, cwy, score, src in cands
@@ -645,11 +785,11 @@ def trace_video(
             ]
             if near:
                 near.sort(
-                    key=lambda x: (1.0 if x[3] == "yolo" else 0.45) * x[2] - 5.0 * x[4],
+                    key=lambda x: (1.0 if x[3] == "tophat" and x[2] >= 0.45 else (0.95 if x[3] == "yolo" else 0.55)) * x[2] - 7.5 * x[4],
                     reverse=True,
                 )
                 bwx, bwy, _, bsrc, _ = near[0]
-                alpha = 0.55
+                alpha = 0.58
                 vx = (1.0 - alpha) * vx + alpha * (bwx - cur_wx)
                 vy = (1.0 - alpha) * vy + alpha * (bwy - cur_wy)
                 cur_wx, cur_wy = bwx, bwy
@@ -657,7 +797,6 @@ def trace_video(
                 missed = 0
             else:
                 missed += 1
-                # Coast along damped prediction without breaking so late re-acquisitions are caught
                 if missed <= 12:
                     cur_wx, cur_wy = pred_wx, pred_wy
 
@@ -780,16 +919,25 @@ def trace_video(
                 cv2.addWeighted(overlay, 0.35, canvas, 0.65, 0, canvas)
                 cv2.polylines(canvas, [pts_f], False, bgr_color, max(3, int(w * 0.005)), cv2.LINE_AA)
                 cv2.polylines(canvas, [pts_f], False, (255, 255, 255), max(1, int(w * 0.002)), cv2.LINE_AA)
+                # Live crisp tracking circle around the tracked ball center
                 hx, hy = int(pts_f[-1][0]), int(pts_f[-1][1])
-                cv2.circle(canvas, (hx, hy), max(4, int(w * 0.007)), (255, 255, 255), -1, cv2.LINE_AA)
-                cv2.circle(canvas, (hx, hy), max(7, int(w * 0.011)), bgr_color, 2, cv2.LINE_AA)
+                ball_r = max(9, int(w * 0.018))
+                cv2.circle(canvas, (hx, hy), ball_r + 2, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.circle(canvas, (hx, hy), ball_r, bgr_color, 2, cv2.LINE_AA)
+                cv2.circle(canvas, (hx, hy), max(3, int(w * 0.005)), (255, 255, 255), -1, cv2.LINE_AA)
 
             if tracer_style in ("both", "boxes"):
+                # Show velocity-pushed search ROI circle around the active tracked ball
+                if t in det_by_t and t > t0:
+                    _, dwx, dwy, _ = det_by_t[t]
+                    cx_f, cy_f = _to_frame(inv_m, t, dwx, dwy)
+                    roi_r = max(24, int(round(max(0.11, 4.0 * tee_diam) * w * 0.5)))
+                    cv2.circle(canvas, (int(cx_f), int(cy_f)), roi_r, (255, 255, 255), 1, cv2.LINE_AA)
                 for dt_t, dwx, dwy, src in detections:
                     if dt_t <= t:
                         bx, by = _to_frame(inv_m, t, dwx, dwy)
                         col = (56, 189, 248) if src == "tee" else ((74, 222, 128) if src == "yolo" else (250, 204, 21))
-                        cv2.rectangle(canvas, (int(bx) - 7, int(by) - 7), (int(bx) + 7, int(by) + 7), col, 1, cv2.LINE_AA)
+                        cv2.circle(canvas, (int(bx), int(by)), 5, col, 1, cv2.LINE_AA)
 
             if est_carry_m is not None and t >= carry_end_t:
                 bpx, bpy = _to_frame(inv_m, t, bounce_wx, bounce_wy)

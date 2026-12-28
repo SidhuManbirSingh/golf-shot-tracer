@@ -262,9 +262,9 @@ final class AppStore: ObservableObject {
         selectedShareShotID = shot.id
         replayTrigger += 1
         if hasValidTrack {
-            showToast("Shot #\(shot.shotNumber) · \(unit.formatDist(Double(carry)))\(unit.distUnit) carry (\(analysis.detections.count) pts)")
+            showToast("Shot #\(shot.shotNumber) · \(unit.formatDist(Double(carry)))\(unit.distUnit) carry (\(analysis.detections.count) pts · ANE: \(analysis.coremlHitCount))")
         } else {
-            showToast("No ball arc detected (\(analysis.detections.count) pts) — load CoreML model in Pipeline")
+            showToast("No ball arc detected (\(analysis.detections.count) pts · ANE: \(analysis.coremlHitCount))")
         }
     }
 
