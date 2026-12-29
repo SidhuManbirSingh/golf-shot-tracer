@@ -46,3 +46,15 @@ npm run preview
 ## Loading a Custom or Pretrained `.onnx` Model
 1. Export or download `golfball_pretrained.onnx` (or your fine-tuned `golfball_fp16.onnx` / `golfball_int8.onnx` from Google Colab).
 2. Either place it at `public/models/golfball.onnx` before building, or open **Settings → Load .onnx Model** in the app to load a `.onnx` file directly from your device.
+
+## Recommended Driving-Range Capture Settings
+- **Bay positioning:** Stand near the **edge of a shaded bay** so auto-exposure doesn't meter for dark concrete and clip the overcast sky to pure white (`>= 250`).
+- **Exposure / Shutter:** Expose for the sky (tap the sky and drag exposure down slightly) and use **`1/1000s`–`1/2000s`** shutter when available to freeze launch motion blur.
+- **Calibration tip:** A bright matte colored ball (e.g., orange/yellow) is helpful for initial camera-angle calibration; standard white golf balls are tracked with the 3-frame achromatic RGB delta + YOLO pipeline.
+
+## Diagnostic Regression CLI
+Run the Python diagnostic tool on any `.mp4`/`.mov` clip to inspect audio impact detection (`1–5 kHz`), `%` clipped sky pixels, 8× contrast-boosted `bg - frame` diffs, and per-candidate gate decisions:
+
+```bash
+backend\.venv\Scripts\python.exe scripts/diagnose_clip.py path/to/swing.mp4 --handedness right --diff-out tmp_diffs
+```
