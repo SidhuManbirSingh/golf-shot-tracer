@@ -26,6 +26,9 @@ export interface GateOptions {
   minLinkedDetections?: number;
   minLaunchAngleDeg?: number;
   maxLaunchAngleDeg?: number;
+  maxWrongDirectionNorm?: number;
+  maxLateralZigZagRatio?: number;
+  minVerticalFirstStepNorm?: number;
   minOutwardDisp?: number;
   maxBlobRadiusNorm?: number;
   maxHoverDisp?: number;
@@ -61,7 +64,10 @@ export function evaluateCandidateTrack(
   const handedness = opts.handedness ?? 'right';
   const minLinked = opts.minLinkedDetections ?? 4;
   const minAngle = opts.minLaunchAngleDeg ?? 6;
-  const maxAngle = opts.maxLaunchAngleDeg ?? 76;
+  const maxAngle = opts.maxLaunchAngleDeg ?? 89;
+  const maxWrongDir = opts.maxWrongDirectionNorm ?? 0.14;
+  const maxZigZag = opts.maxLateralZigZagRatio ?? 1.65;
+  const minVertStep = opts.minVerticalFirstStepNorm ?? 0.045;
   const minOutward = opts.minOutwardDisp ?? 0.05;
   const maxRadius = opts.maxBlobRadiusNorm ?? 0.06;
   const maxHover = opts.maxHoverDisp ?? 0.012;
@@ -82,7 +88,7 @@ export function evaluateCandidateTrack(
   const outwardDisp = Math.hypot(dxTotal, dyUp);
 
   // Handedness / forward wedge check
-  if (handedness === 'right' && dxTotal < -0.04) {
+  if (handedness === 'right' && dxTotal < -maxWrongDir) {
     return {
       accepted: false,
       rejectReason: 'wrong_direction',
@@ -90,11 +96,26 @@ export function evaluateCandidateTrack(
       outwardDisp,
     };
   }
-  if (handedness === 'left' && dxTotal > 0.04) {
+  if (handedness === 'left' && dxTotal > maxWrongDir) {
     return {
       accepted: false,
       rejectReason: 'wrong_direction',
       launchAngleDeg: 90,
+      outwardDisp,
+    };
+  }
+
+  // Reject horizontal zig-zags typical of golfer torso / clubhead motion
+  let xPath = 0;
+  for (let i = 1; i < points.length; i++) {
+    xPath += Math.abs(points[i].x - points[i - 1].x);
+  }
+  const netX = Math.abs(last.x - first.x);
+  if (points.length >= 4 && xPath > Math.max(0.045, maxZigZag * netX)) {
+    return {
+      accepted: false,
+      rejectReason: 'vertical_backswing',
+      launchAngleDeg: 88,
       outwardDisp,
     };
   }
@@ -108,8 +129,16 @@ export function evaluateCandidateTrack(
       ? 0
       : (Math.atan2(dyEarly, Math.max(0.002, dxEarly)) * 180) / Math.PI;
 
-  // Reject near-vertical backswing arcs (e.g. hip -> clubhead straight up)
-  if (launchAngleDeg > maxAngle && Math.abs(dxTotal) < 0.045) {
+  // Reject near-vertical backswing arcs (e.g. >89 deg or slow hip/clubhead start)
+  if (launchAngleDeg > maxAngle) {
+    return {
+      accepted: false,
+      rejectReason: 'vertical_backswing',
+      launchAngleDeg,
+      outwardDisp,
+    };
+  }
+  if (launchAngleDeg > 74 && tee.y - points[1].y < minVertStep) {
     return {
       accepted: false,
       rejectReason: 'vertical_backswing',

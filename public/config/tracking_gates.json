@@ -5,7 +5,10 @@
   "dualPolarityWindowSec": 0.10,
   "preImpactBgFrames": 8,
   "defaultHandedness": "right",
-  "launchAngleDeg": { "min": 6, "max": 76 },
+  "launchAngleDeg": { "min": 6, "max": 89 },
+  "maxWrongDirectionNorm": 0.14,
+  "maxLateralZigZagRatio": 1.65,
+  "minVerticalFirstStepNorm": 0.045,
   "minLinkedDetections": 4,
   "maxBlobRadiusNorm": 0.06,
   "maxHoverDisplacementNorm": 0.012,
@@ -13,6 +16,6 @@
   "skyClippedThreshold": 250,
   "skyClippedWarnPct": 45,
   "kalmanGateRadiusMult": 3.5,
-  "achromaticMaxSatDiff": 55,
+  "achromaticMaxSatDiff": 105,
   "achromaticMinDelta": 14
 }

@@ -28,7 +28,10 @@ def load_tracking_gates() -> dict[str, Any]:
         "dualPolarityWindowSec": 0.10,
         "preImpactBgFrames": 8,
         "defaultHandedness": "right",
-        "launchAngleDeg": {"min": 6, "max": 76},
+        "launchAngleDeg": {"min": 6, "max": 89},
+        "maxWrongDirectionNorm": 0.14,
+        "maxLateralZigZagRatio": 1.65,
+        "minVerticalFirstStepNorm": 0.045,
         "minLinkedDetections": 4,
         "maxBlobRadiusNorm": 0.06,
         "maxHoverDisplacementNorm": 0.012,
@@ -114,7 +117,10 @@ def evaluate_candidate_track(
     g = gates or load_tracking_gates()
     min_linked = int(g.get("minLinkedDetections", 4))
     min_ang = float(g.get("launchAngleDeg", {}).get("min", 6))
-    max_ang = float(g.get("launchAngleDeg", {}).get("max", 76))
+    max_ang = float(g.get("launchAngleDeg", {}).get("max", 89))
+    max_wrong_dir = float(g.get("maxWrongDirectionNorm", 0.14))
+    max_zigzag = float(g.get("maxLateralZigZagRatio", 1.65))
+    min_vert_step = float(g.get("minVerticalFirstStepNorm", 0.045))
     min_outward = float(g.get("minOutwardDisplacementNorm", 0.05))
     max_hover = float(g.get("maxHoverDisplacementNorm", 0.012))
 
@@ -127,17 +133,24 @@ def evaluate_candidate_track(
     dy_up = tee_wy_n - last[2]
     outward_disp = float(np.hypot(dx_total, dy_up))
 
-    if handedness == "right" and dx_total < -0.04:
+    if handedness == "right" and dx_total < -max_wrong_dir:
         return False, "wrong_direction", {"launchAngleDeg": 90.0, "outwardDisp": outward_disp}
-    if handedness == "left" and dx_total > 0.04:
+    if handedness == "left" and dx_total > max_wrong_dir:
         return False, "wrong_direction", {"launchAngleDeg": 90.0, "outwardDisp": outward_disp}
+
+    x_path = float(sum(abs(points[i][1] - points[i - 1][1]) for i in range(1, len(points))))
+    net_x = abs(last[1] - first[1])
+    if len(points) >= 4 and x_path > max(0.045, max_zigzag * net_x):
+        return False, "vertical_backswing", {"launchAngleDeg": 88.0, "outwardDisp": outward_disp}
 
     early = points[min(len(points) - 1, 2)]
     dx_early = abs(early[1] - first[1])
     dy_early = first[2] - early[2]
     launch_deg = 0.0 if dy_early <= 0 else float(np.degrees(np.arctan2(dy_early, max(0.002, dx_early))))
 
-    if launch_deg > max_ang and abs(dx_total) < 0.045:
+    if launch_deg > max_ang:
+        return False, "vertical_backswing", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
+    if launch_deg > 74.0 and (tee_wy_n - points[1][2]) < min_vert_step:
         return False, "vertical_backswing", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
     if launch_deg < min_ang and dy_up < 0.03:
         return False, "insufficient_displacement", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
@@ -746,8 +759,9 @@ def trace_video(
         t0 = max(1, min(n - 5, int(round(t0_override_sec * fps))))
     elif audio_t0_sec is not None:
         t0_audio = max(1, min(n - 5, int(round(audio_t0_sec * fps))))
-        # Use audio impact if visual trigger drifted more than 0.25s away
-        if abs(t0_audio - t0) > int(round(fps * 0.25)):
+        # Only snap to audio impact when it agrees within +-0.35s of visual tee departure
+        # (prevents early mic bumps/mat taps from overriding a confirmed visual launch)
+        if abs(t0_audio - t0) <= int(round(fps * 0.35)):
             t0 = t0_audio
 
     if progress_cb:
@@ -809,16 +823,20 @@ def trace_video(
             next_bgr = _warp_roi_bgr(t_idx + 1)
             curr_p = grays[t_idx][y1:y2, x1:x2].astype(np.float32)
 
-            # Achromatic white RGB delta: min(dB, dG, dR) with low color saturation (suppresses yellow markers/hands)
+            # Achromatic white RGB delta blended with grayscale diff (suppresses vivid yellow/green clutter)
             sat = np.max(curr_bgr, axis=2) - np.min(curr_bgr, axis=2)
             delta_rgb = curr_bgr - np.maximum(prev_bgr, next_bgr)
             white_delta = np.maximum(0.0, np.min(delta_rgb, axis=2))
-            white_delta[sat > max_sat_diff] = 0.0
+            prev_p = cv2.cvtColor(prev_bgr.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+            next_p = cv2.cvtColor(next_bgr.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+            gray_delta = np.maximum(0.0, curr_p - np.maximum(prev_p, next_p))
+            blended_white = 0.60 * white_delta + 0.40 * gray_delta
+            blended_white[sat > max_sat_diff] = 0.0
 
             if is_bright_sky:
                 bg_min = np.minimum(prev_bgr, next_bgr)
                 dark_rgb = np.maximum(0.0, np.min(bg_min - curr_bgr, axis=2))
-                diff_p = np.maximum(dark_rgb, white_delta)
+                diff_p = np.maximum(dark_rgb, blended_white)
                 # Pre-impact median bg - frame dual-polarity boost in first 0.10s
                 if (t_idx - t0) / fps <= float(gates.get("dualPolarityWindowSec", 0.10)):
                     bg_crop = pre_bg_gray[y1:y2, x1:x2]
@@ -827,7 +845,7 @@ def trace_video(
                     diff_p = np.maximum(diff_p, dual)
                 bmask = (diff_p >= min_diff).astype(np.uint8) * 255
             else:
-                diff_p = white_delta
+                diff_p = blended_white
                 bmask = ((diff_p >= min_diff) & (curr_p >= min_lum)).astype(np.uint8) * 255
 
             num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(bmask)
@@ -1033,7 +1051,18 @@ def trace_video(
     sample_ts = np.arange(t0, end_t + 1, dtype=np.float64)
 
     is_valid_track = len(detections) >= int(gates.get("minLinkedDetections", 4))
-    rejected_count = sum(1 for c in candidate_reports if not c["accepted"])
+    accepted_report = next((c for c in candidate_reports if c.get("accepted")), None)
+    if (
+        is_valid_track
+        and impact_source != "audio"
+        and accepted_report is not None
+        and float(accepted_report.get("launchAngleDeg", 0.0)) > 74.0
+        and len(detections) < 8
+    ):
+        is_valid_track = False
+        rejected_count = max(1, sum(1 for c in candidate_reports if not c["accepted"]) + 1)
+    else:
+        rejected_count = sum(1 for c in candidate_reports if not c["accepted"])
     failure_reason: str | None = None
     failure_message: str | None = None
     if not is_valid_track:
@@ -1167,19 +1196,27 @@ def trace_video(
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg encoding failed: {stderr_bytes.decode(errors='ignore')[:300]}")
 
-    apex_idx = int(np.argmin(curve_wy))
+    apex_idx = int(np.argmin(curve_wy)) if len(curve_wy) > 0 else 0
     frame_times = [float(t / fps) for t in range(n)]
     cum_dx_norm = [float(cum_m[t][0, 2] / w) for t in range(n)]
     cum_dy_norm = [float(cum_m[t][1, 2] / h) for t in range(n)]
 
-    curve_world_points = [
-        {"timeSec": float(sample_ts[i] / fps), "wx": float(curve_wx[i] / w), "wy": float(curve_wy[i] / h)}
-        for i in range(len(sample_ts))
-    ]
-    tracked_world_boxes = [
-        {"timeSec": float(dt_t / fps), "wx": float(dwx / w), "wy": float(dwy / h), "source": src}
-        for dt_t, dwx, dwy, src in detections
-    ]
+    curve_world_points = (
+        [
+            {"timeSec": float(sample_ts[i] / fps), "wx": float(curve_wx[i] / w), "wy": float(curve_wy[i] / h)}
+            for i in range(min(len(sample_ts), len(curve_wx)))
+        ]
+        if is_valid_track
+        else []
+    )
+    tracked_world_boxes = (
+        [
+            {"timeSec": float(dt_t / fps), "wx": float(dwx / w), "wy": float(dwy / h), "source": src}
+            for dt_t, dwx, dwy, src in detections
+        ]
+        if is_valid_track
+        else []
+    )
 
     elapsed_ms = int((time.perf_counter() - t_start) * 1000)
     if progress_cb:
