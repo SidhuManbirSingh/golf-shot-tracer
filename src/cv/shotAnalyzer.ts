@@ -4,7 +4,6 @@ import { extractVideoFrames } from './frameExtractor.ts';
 import { computeCameraStabilization } from './stabilizer.ts';
 import {
   classifyFailureReason,
-  computeAchromaticDelta,
   evaluateCandidateTrack,
   isInLaunchWedge,
 } from './trackGates.ts';
@@ -254,6 +253,10 @@ function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
     video.addEventListener('seeked', finish);
     video.currentTime = target;
   });
+}
+
+function yieldToPaint(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
 /**
