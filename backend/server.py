@@ -84,6 +84,7 @@ async def trace_endpoint(
     landing_y: float | None = Form(None),
     tracer_color: str = Form("#f97316"),
     tracer_style: str = Form("both"),
+    handedness: str = Form("right"),
 ):
     if _detector is None:
         raise HTTPException(status_code=503, detail="Detector not initialized")
@@ -108,6 +109,7 @@ async def trace_endpoint(
             landing_norm=landing_norm,
             tracer_color=tracer_color,
             tracer_style=tracer_style,
+            handedness=handedness,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -14,10 +14,142 @@ import imageio_ffmpeg
 import numpy as np
 import onnxruntime as ort
 from scipy.interpolate import make_smoothing_spline
+from scipy.signal import butter, filtfilt
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "public" / "models"
+GATES_PATH = Path(__file__).resolve().parent.parent / "public" / "config" / "tracking_gates.json"
 MANIFEST_PATH = MODELS_DIR / "model_manifest.json"
 DEFAULT_MODEL_PATH = MODELS_DIR / "golfball.onnx"
+
+
+def load_tracking_gates() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "searchWindowSec": 0.35,
+        "dualPolarityWindowSec": 0.10,
+        "preImpactBgFrames": 8,
+        "defaultHandedness": "right",
+        "launchAngleDeg": {"min": 6, "max": 76},
+        "minLinkedDetections": 4,
+        "maxBlobRadiusNorm": 0.06,
+        "maxHoverDisplacementNorm": 0.012,
+        "minOutwardDisplacementNorm": 0.05,
+        "skyClippedThreshold": 250,
+        "skyClippedWarnPct": 45,
+        "achromaticMaxSatDiff": 65,
+    }
+    if GATES_PATH.exists():
+        try:
+            defaults.update(json.loads(GATES_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return defaults
+
+
+def detect_audio_impact(video_path: str | Path) -> tuple[float | None, float, str]:
+    """1–5 kHz bandpass RMS transient detector via ffmpeg + scipy. Degrades to motion_fallback."""
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    sr = 16000
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-f",
+        "f32le",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=12)
+        if proc.returncode != 0 or len(proc.stdout) < sr * 4 // 5:
+            return None, 0.0, "motion_fallback"
+        pcm = np.frombuffer(proc.stdout, dtype=np.float32)
+        if pcm.size < 400:
+            return None, 0.0, "motion_fallback"
+        b, a = butter(3, [1000.0 / (0.5 * sr), 5000.0 / (0.5 * sr)], btype="band")
+        filtered = filtfilt(b, a, pcm.astype(np.float64))
+        win = max(64, int(sr * 0.015))
+        step = max(32, win // 2)
+        rms_vals = []
+        times = []
+        for s in range(0, len(filtered) - win + 1, step):
+            seg = filtered[s : s + win]
+            rms_vals.append(float(np.sqrt(np.mean(seg * seg))))
+            times.append((s + 0.5 * win) / sr)
+        if len(rms_vals) < 6:
+            return None, 0.0, "motion_fallback"
+        arr = np.array(rms_vals, dtype=np.float64)
+        med = max(1e-6, float(np.median(arr)))
+        idx = int(np.argmax(arr))
+        peak = float(arr[idx])
+        ratio = peak / med
+        if peak >= 0.015 and ratio >= 4.5:
+            conf = float(min(0.99, max(0.5, (ratio - 4.0) / 16.0 + 0.5)))
+            return float(times[idx]), conf, "audio"
+    except Exception:
+        pass
+    return None, 0.0, "motion_fallback"
+
+
+def compute_sky_clipped_pct(gray0: np.ndarray, threshold: int = 250) -> float:
+    h, w = gray0.shape[:2]
+    patch = gray0[int(h * 0.05) : int(h * 0.35), int(w * 0.20) : int(w * 0.85)]
+    if patch.size == 0:
+        return 0.0
+    return float(np.mean(patch >= threshold) * 100.0)
+
+
+def evaluate_candidate_track(
+    points: list[tuple[int, float, float, str]],
+    tee_wx_n: float,
+    tee_wy_n: float,
+    handedness: str = "right",
+    gates: dict[str, Any] | None = None,
+) -> tuple[bool, str | None, dict[str, float]]:
+    """Pure anti-backswing, handedness, launch-angle, and anti-clubhead hover gate."""
+    g = gates or load_tracking_gates()
+    min_linked = int(g.get("minLinkedDetections", 4))
+    min_ang = float(g.get("launchAngleDeg", {}).get("min", 6))
+    max_ang = float(g.get("launchAngleDeg", {}).get("max", 76))
+    min_outward = float(g.get("minOutwardDisplacementNorm", 0.05))
+    max_hover = float(g.get("maxHoverDisplacementNorm", 0.012))
+
+    if len(points) < min_linked:
+        return False, "too_short", {"launchAngleDeg": 0.0, "outwardDisp": 0.0}
+
+    first = points[0]
+    last = points[-1]
+    dx_total = last[1] - tee_wx_n
+    dy_up = tee_wy_n - last[2]
+    outward_disp = float(np.hypot(dx_total, dy_up))
+
+    if handedness == "right" and dx_total < -0.04:
+        return False, "wrong_direction", {"launchAngleDeg": 90.0, "outwardDisp": outward_disp}
+    if handedness == "left" and dx_total > 0.04:
+        return False, "wrong_direction", {"launchAngleDeg": 90.0, "outwardDisp": outward_disp}
+
+    early = points[min(len(points) - 1, 2)]
+    dx_early = abs(early[1] - first[1])
+    dy_early = first[2] - early[2]
+    launch_deg = 0.0 if dy_early <= 0 else float(np.degrees(np.arctan2(dy_early, max(0.002, dx_early))))
+
+    if launch_deg > max_ang and abs(dx_total) < 0.045:
+        return False, "vertical_backswing", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
+    if launch_deg < min_ang and dy_up < 0.03:
+        return False, "insufficient_displacement", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
+    if outward_disp < min_outward or dy_up < 0.03:
+        return False, "insufficient_displacement", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
+
+    if len(points) >= 4:
+        tail_move = float(np.hypot(points[-1][1] - points[-3][1], points[-1][2] - points[-3][2]))
+        if tail_move < max_hover and outward_disp < 0.16:
+            return False, "clubhead_hover_or_size", {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
+
+    return True, None, {"launchAngleDeg": launch_deg, "outwardDisp": outward_disp}
 
 
 def load_model_manifest(manifest_path: str | Path = MANIFEST_PATH) -> dict[str, Any]:
@@ -563,10 +695,13 @@ def trace_video(
     landing_norm: tuple[float, float] | None = None,
     tracer_color: str = "#f97316",
     tracer_style: str = "both",
+    handedness: str = "right",
+    t0_override_sec: float | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run full stabilized YOLO + temporal-innovation golf shot trace and export H.264 MP4."""
+    """Run full stabilized YOLO + achromatic 3-frame RGB delta + audio/motion impact trace."""
     t_start = time.perf_counter()
+    gates = load_tracking_gates()
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise ValueError("Could not open video file.")
@@ -593,6 +728,11 @@ def trace_video(
         raise ValueError(f"Video is {duration_sec:.1f}s long. Please trim to <= 15 seconds.")
 
     h, w = frames[0].shape[:2]
+    sky_clipped_pct = compute_sky_clipped_pct(grays[0], int(gates.get("skyClippedThreshold", 250)))
+    audio_t0_sec, audio_conf, impact_source = detect_audio_impact(video_path)
+    if t0_override_sec is not None:
+        impact_source = "manual"
+
     if progress_cb:
         progress_cb(15, "Stabilizing camera motion...")
 
@@ -602,15 +742,32 @@ def trace_video(
         progress_cb(30, "Locating ball on tee...")
 
     tee_wx, tee_wy, t0, tee_diam = _find_tee_and_impact(frames, grays, cum_m, inv_m, detector, w, h, tee_norm)
+    if t0_override_sec is not None:
+        t0 = max(1, min(n - 5, int(round(t0_override_sec * fps))))
+    elif audio_t0_sec is not None:
+        t0_audio = max(1, min(n - 5, int(round(audio_t0_sec * fps))))
+        # Use audio impact if visual trigger drifted more than 0.25s away
+        if abs(t0_audio - t0) > int(round(fps * 0.25)):
+            t0 = t0_audio
 
     if progress_cb:
         progress_cb(45, "Tracking ball flight...")
+
+    # Pre-impact static median background (frames t0-8..t0) for dual-polarity backlit diff
+    bg_start = max(0, t0 - int(gates.get("preImpactBgFrames", 8)))
+    pre_bg_bgr = (
+        np.median(np.stack(frames[bg_start:t0], axis=0), axis=0).astype(np.float32)
+        if t0 > bg_start
+        else frames[0].astype(np.float32)
+    )
+    pre_bg_gray = cv2.cvtColor(pre_bg_bgr.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
 
     # Detect bright/overcast sky automatically
     sky_patch = grays[0][int(h * 0.05) : int(h * 0.35), :]
     is_bright_sky = float(np.mean(sky_patch)) >= 160.0 if sky_patch.size > 0 else False
     min_diff = 7 if is_bright_sky else 11
     min_lum = 90 if is_bright_sky else 120
+    max_sat_diff = float(gates.get("achromaticMaxSatDiff", 65))
 
     def _make_roi(cx_n: float, cy_n: float, rw_n: float, rh_n: float) -> tuple[float, float, float, float]:
         rw_c = min(1.0, rw_n)
@@ -639,22 +796,38 @@ def trace_video(
             cwx, cwy = _to_world(cum_m, t_idx, x1 + lx, y1 + ly)
             out.append((cwx / w, cwy / h, conf, "yolo"))
 
-        # 2) Full-affine stabilized 3-frame temporal blobs in ROI (zero handheld-pan grass streaks!)
+        # 2) Full-affine stabilized 3-frame achromatic white RGB delta + dual-polarity backlit diff
         if 0 < t_idx < n - 1:
             shift_crop = np.array([[1.0, 0.0, -x1], [0.0, 1.0, -y1], [0.0, 0.0, 1.0]], dtype=np.float64)
 
-            def _warp_roi(src_t: int) -> np.ndarray:
+            def _warp_roi_bgr(src_t: int) -> np.ndarray:
                 m_warp = shift_crop @ _m3(inv_m[t_idx]) @ _m3(cum_m[src_t])
-                return cv2.warpAffine(grays[src_t], m_warp[:2], (x2 - x1, y2 - y1), flags=cv2.INTER_LINEAR).astype(np.float32)
+                return cv2.warpAffine(frames[src_t], m_warp[:2], (x2 - x1, y2 - y1), flags=cv2.INTER_LINEAR).astype(np.float32)
 
+            curr_bgr = frames[t_idx][y1:y2, x1:x2].astype(np.float32)
+            prev_bgr = _warp_roi_bgr(t_idx - 1)
+            next_bgr = _warp_roi_bgr(t_idx + 1)
             curr_p = grays[t_idx][y1:y2, x1:x2].astype(np.float32)
-            prev_p = _warp_roi(t_idx - 1)
-            next_p = _warp_roi(t_idx + 1)
+
+            # Achromatic white RGB delta: min(dB, dG, dR) with low color saturation (suppresses yellow markers/hands)
+            sat = np.max(curr_bgr, axis=2) - np.min(curr_bgr, axis=2)
+            delta_rgb = curr_bgr - np.maximum(prev_bgr, next_bgr)
+            white_delta = np.maximum(0.0, np.min(delta_rgb, axis=2))
+            white_delta[sat > max_sat_diff] = 0.0
+
             if is_bright_sky:
-                diff_p = np.maximum(0.0, np.minimum(prev_p, next_p) - curr_p)
+                bg_min = np.minimum(prev_bgr, next_bgr)
+                dark_rgb = np.maximum(0.0, np.min(bg_min - curr_bgr, axis=2))
+                diff_p = np.maximum(dark_rgb, white_delta)
+                # Pre-impact median bg - frame dual-polarity boost in first 0.10s
+                if (t_idx - t0) / fps <= float(gates.get("dualPolarityWindowSec", 0.10)):
+                    bg_crop = pre_bg_gray[y1:y2, x1:x2]
+                    dual = np.maximum(0.0, np.abs(bg_crop - curr_p))
+                    dual[bg_crop < 160.0] = 0.0
+                    diff_p = np.maximum(diff_p, dual)
                 bmask = (diff_p >= min_diff).astype(np.uint8) * 255
             else:
-                diff_p = np.maximum(0.0, curr_p - np.maximum(prev_p, next_p))
+                diff_p = white_delta
                 bmask = ((diff_p >= min_diff) & (curr_p >= min_lum)).astype(np.uint8) * 255
 
             num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(bmask)
@@ -671,94 +844,114 @@ def trace_video(
                 by = y1 + float(centroids[k][1])
                 peak = float(diff_p[labels == k].max())
                 bwx, bwy = _to_world(cum_m, t_idx, bx, by)
-                # Normalize peak brightness diff cleanly into [0, 1.0]
                 out.append((bwx / w, bwy / h, min(1.0, peak / 110.0), "tophat"))
 
         return out
 
     tee_wx_n, tee_wy_n = tee_wx / w, tee_wy / h
-    cur_wx, cur_wy = tee_wx_n, tee_wy_n
-    vx, vy = 0.0, 0.0
     gravity = 0.0012
-    prev_r = 0.0
-    det_norm: list[tuple[int, float, float, str]] = [(t0, tee_wx_n, tee_wy_n, "tee")]
-    search_radii_norm: list[tuple[int, float]] = []
-
-    # Stage 1: Launch Window (wider educated-guess ROI for the fast first ~10-15 frames / 0.45s)
     launch_frames = min(15, max(10, int(round(fps * 0.45))))
-    for t in range(t0 + 1, min(n, t0 + launch_frames + 1)):
-        dt_frames = t - t0
-        tx_px, ty_px = _to_frame(inv_m, t, cur_wx * w, cur_wy * h)
-        tx_cur, ty_cur = tx_px / w, ty_px / h
-        if len(det_norm) == 1:
-            # Educated guess upward launch corridor (blocks golfer/clubhead far left, covers straight & push shots)
-            roi = (
-                max(0.0, tx_cur - 0.09),
-                max(0.0, ty_cur - 0.30),
-                0.42,
-                0.28,
-            )
-            search_radii_norm.append((t, 0.14))
-        else:
-            # Push ROI ahead along current velocity vector
-            df_step = max(1, t - det_norm[-1][0])
-            pred_wx = cur_wx + vx * df_step
-            pred_wy = cur_wy + vy * df_step + 0.5 * gravity * (df_step ** 2)
-            p_px, p_py = _to_frame(inv_m, t, pred_wx * w, pred_wy * h)
-            roi_w = max(0.16, min(0.28, 6.0 * tee_diam))
-            roi = _make_roi(p_px / w, p_py / h, roi_w, roi_w * (w / h))
-            search_radii_norm.append((t, roi_w * 0.5))
+    search_end_t = min(n - 3, t0 + max(1, int(round(fps * float(gates.get("searchWindowSec", 0.35))))))
 
-        cands = _get_roi_candidates(t, roi, allow_streak=(dt_frames <= 10))
-        valid: list[tuple[float, float, float, str, float]] = []
-        for cwx, cwy, score, src in cands:
-            if cwx < tee_wx_n - 0.06 or cwy >= cur_wy - 0.002:
-                continue
-            r_tee = float(np.hypot(cwx - tee_wx_n, cwy - tee_wy_n))
-            if r_tee <= prev_r + 0.005:
-                continue
-            if len(det_norm) == 1:
-                if r_tee < 0.02 or r_tee > 0.30:
-                    continue
-                # On the first airborne launch frame, require strong moving contrast (blocks dim arm/edge noise) or YOLO
-                if src == "tophat" and score < 0.35:
-                    continue
-                src_bonus = 0.35 if (src == "tophat" and score >= 0.55) else (0.30 if src == "yolo" else 0.0)
-                rank = score + src_bonus - 0.6 * r_tee
-            else:
-                df_step = max(1, t - det_norm[-1][0])
-                pred_x = cur_wx + vx * df_step
-                pred_y = cur_wy + vy * df_step + 0.5 * gravity * (df_step ** 2)
-                dist = float(np.hypot(cwx - pred_x, cwy - pred_y))
-                gate_l = 0.14 if len(det_norm) == 2 else 0.095
-                if dist > gate_l:
-                    continue
-                src_bonus = 0.35 if (src == "tophat" and score >= 0.45) else (0.30 if src == "yolo" else 0.0)
-                rank = score + src_bonus + 1.0 * (1.0 - dist / gate_l)
-            valid.append((cwx, cwy, score, src, rank))
+    det_norm: list[tuple[int, float, float, str]] = []
+    search_radii_norm: list[tuple[int, float]] = []
+    candidate_reports: list[dict[str, Any]] = []
 
-        if valid:
-            valid.sort(key=lambda x: x[4], reverse=True)
-            bwx, bwy, _, bsrc, _ = valid[0]
-            df = max(1, t - det_norm[-1][0])
-            new_vx = (bwx - cur_wx) / df
-            new_vy = (bwy - cur_wy) / df
-            if len(det_norm) == 1:
-                # Damp initial tee->first-blob jump to account for perspective foreshortening
-                vx, vy = new_vx * 0.60, new_vy * 0.60
-            elif len(det_norm) == 2:
-                vx, vy = new_vx * 0.85, new_vy * 0.85
+    # Reject-and-continue loop over [t0, t0 + 0.35s]: never freeze on first backswing/clubhead track!
+    for start_t in range(t0, search_end_t + 1):
+        cur_wx, cur_wy = tee_wx_n, tee_wy_n
+        vx, vy = 0.0, 0.0
+        prev_r = 0.0
+        attempt: list[tuple[int, float, float, str]] = [(start_t, tee_wx_n, tee_wy_n, "tee")]
+        attempt_radii: list[tuple[int, float]] = []
+
+        for t in range(start_t + 1, min(n, start_t + launch_frames + 1)):
+            dt_frames = t - start_t
+            tx_px, ty_px = _to_frame(inv_m, t, cur_wx * w, cur_wy * h)
+            tx_cur, ty_cur = tx_px / w, ty_px / h
+            if len(attempt) == 1:
+                roi_cx = tx_cur + (0.12 if handedness == "right" else -0.12)
+                roi = _make_roi(roi_cx, ty_cur - 0.16, 0.42, 0.28)
+                attempt_radii.append((t, 0.14))
             else:
-                vx = 0.35 * vx + 0.65 * new_vx
-                vy = 0.35 * vy + 0.65 * new_vy
-            cur_wx, cur_wy = bwx, bwy
-            prev_r = float(np.hypot(cur_wx - tee_wx_n, cur_wy - tee_wy_n))
-            det_norm.append((t, cur_wx, cur_wy, bsrc))
+                df_step = max(1, t - attempt[-1][0])
+                pred_wx = cur_wx + vx * df_step
+                pred_wy = cur_wy + vy * df_step + 0.5 * gravity * (df_step ** 2)
+                p_px, p_py = _to_frame(inv_m, t, pred_wx * w, pred_wy * h)
+                roi_w = max(0.16, min(0.28, 6.0 * tee_diam))
+                roi = _make_roi(p_px / w, p_py / h, roi_w, roi_w * (w / h))
+                attempt_radii.append((t, roi_w * 0.5))
+
+            cands = _get_roi_candidates(t, roi, allow_streak=(dt_frames <= 10))
+            valid: list[tuple[float, float, float, str, float]] = []
+            for cwx, cwy, score, src in cands:
+                if handedness == "right" and cwx < tee_wx_n - 0.06:
+                    continue
+                if handedness == "left" and cwx > tee_wx_n + 0.06:
+                    continue
+                if cwy >= cur_wy - 0.002:
+                    continue
+                r_tee = float(np.hypot(cwx - tee_wx_n, cwy - tee_wy_n))
+                if r_tee <= prev_r + 0.005:
+                    continue
+                if len(attempt) == 1:
+                    if r_tee < 0.02 or r_tee > 0.30:
+                        continue
+                    if src == "tophat" and score < 0.35:
+                        continue
+                    src_bonus = 0.35 if (src == "tophat" and score >= 0.55) else (0.30 if src == "yolo" else 0.0)
+                    rank = score + src_bonus - 0.6 * r_tee
+                else:
+                    df_step = max(1, t - attempt[-1][0])
+                    pred_x = cur_wx + vx * df_step
+                    pred_y = cur_wy + vy * df_step + 0.5 * gravity * (df_step ** 2)
+                    dist = float(np.hypot(cwx - pred_x, cwy - pred_y))
+                    gate_l = 0.14 if len(attempt) == 2 else 0.095
+                    if dist > gate_l:
+                        continue
+                    src_bonus = 0.35 if (src == "tophat" and score >= 0.45) else (0.30 if src == "yolo" else 0.0)
+                    rank = score + src_bonus + 1.0 * (1.0 - dist / gate_l)
+                valid.append((cwx, cwy, score, src, rank))
+
+            if valid:
+                valid.sort(key=lambda x: x[4], reverse=True)
+                bwx, bwy, _, bsrc, _ = valid[0]
+                df = max(1, t - attempt[-1][0])
+                new_vx = (bwx - cur_wx) / df
+                new_vy = (bwy - cur_wy) / df
+                if len(attempt) == 1:
+                    vx, vy = new_vx * 0.60, new_vy * 0.60
+                elif len(attempt) == 2:
+                    vx, vy = new_vx * 0.85, new_vy * 0.85
+                else:
+                    vx = 0.35 * vx + 0.65 * new_vx
+                    vy = 0.35 * vy + 0.65 * new_vy
+                cur_wx, cur_wy = bwx, bwy
+                prev_r = float(np.hypot(cur_wx - tee_wx_n, cur_wy - tee_wy_n))
+                attempt.append((t, cur_wx, cur_wy, bsrc))
+
+        accepted, reject_reason, metrics = evaluate_candidate_track(attempt, tee_wx_n, tee_wy_n, handedness, gates)
+        candidate_reports.append({
+            "startFrame": start_t,
+            "points": len(attempt),
+            "accepted": accepted,
+            "rejectReason": reject_reason,
+            **metrics,
+        })
+        if accepted:
+            det_norm = attempt
+            search_radii_norm = attempt_radii
+            t0 = start_t
+            break
 
     # Stage 2: Tight velocity-pushed circular/square ROI (~4x D) following ALL the way to final frame
     base_roi_diam = max(0.11, min(0.22, 4.0 * tee_diam))
     missed = 0
     if len(det_norm) >= 2:
+        cur_wx, cur_wy = det_norm[-1][1], det_norm[-1][2]
+        df_l = max(1, det_norm[-1][0] - det_norm[-2][0])
+        vx = (cur_wx - det_norm[-2][1]) / df_l
+        vy = (cur_wy - det_norm[-2][2]) / df_l
         start_follow = det_norm[-1][0] + 1
         for t in range(start_follow, n):
             vx *= 0.96
@@ -768,7 +961,6 @@ def trace_video(
             px_f, py_f = _to_frame(inv_m, t, pred_wx * w, pred_wy * h)
             px_n, py_n = px_f / w, py_f / h
 
-            # Keep ROI clamped inside visible frame so every single frame is checked
             search_cx = max(0.05, min(0.95, px_n))
             search_cy = max(0.05, min(0.95, py_n))
             scale_mult = 1.0 if missed < 2 else (1.5 if missed < 6 else 2.0)
@@ -840,7 +1032,25 @@ def trace_video(
     ts_u, wxs_u, wys_u = uniq_t, wxs[uniq_idx], wys[uniq_idx]
     sample_ts = np.arange(t0, end_t + 1, dtype=np.float64)
 
-    if len(ts_u) >= 4:
+    is_valid_track = len(detections) >= int(gates.get("minLinkedDetections", 4))
+    rejected_count = sum(1 for c in candidate_reports if not c["accepted"])
+    failure_reason: str | None = None
+    failure_message: str | None = None
+    if not is_valid_track:
+        if sky_clipped_pct >= float(gates.get("skyClippedWarnPct", 45)):
+            failure_reason = "sky_overexposed"
+            failure_message = f"No ball detected — Sky overexposed ({sky_clipped_pct:.0f}% clipped white sky)"
+        elif rejected_count > 0:
+            failure_reason = "filtered_backswing"
+            failure_message = "No ball detected — Filtered out backswing / clubhead motion"
+        elif impact_source != "audio":
+            failure_reason = "no_audio_impact"
+            failure_message = "No ball detected — No audio impact and low contrast past tee"
+        else:
+            failure_reason = "low_contrast"
+            failure_message = "No ball detected — Low contrast past tee"
+
+    if is_valid_track and len(ts_u) >= 4:
         try:
             spl_x = make_smoothing_spline(ts_u, wxs_u, lam=max(1.0, len(ts_u) * 2.5))
             spl_y = make_smoothing_spline(ts_u, wys_u, lam=max(1.0, len(ts_u) * 2.5))
@@ -851,24 +1061,23 @@ def trace_video(
             py_coef = np.polyfit(ts_u, wys_u, deg=min(2, len(ts_u) - 1))
             curve_wx = np.polyval(px_coef, sample_ts)
             curve_wy = np.polyval(py_coef, sample_ts)
-    elif len(ts_u) >= 2:
+    elif is_valid_track and len(ts_u) >= 2:
         px_coef = np.polyfit(ts_u, wxs_u, deg=min(2, len(ts_u) - 1))
         py_coef = np.polyfit(ts_u, wys_u, deg=min(2, len(ts_u) - 1))
         curve_wx = np.polyval(px_coef, sample_ts)
         curve_wy = np.polyval(py_coef, sample_ts)
     else:
-        # Synthetic fallback arc if only tee was found
-        s = (sample_ts - t0) / max(1.0, end_t - t0)
-        curve_wx = tee_wx + s * (w * 0.04)
-        curve_wy = tee_wy - 4.0 * (h * 0.38) * s * (1.0 - s)
+        # Honest no-ball state: never fabricate a synthetic Carry: ~18m arc!
+        curve_wx = np.array([tee_wx], dtype=np.float64)
+        curve_wy = np.array([tee_wy], dtype=np.float64)
 
     # Anchor start at exact tee
     curve_wx[0] = tee_wx
     curve_wy[0] = tee_wy
 
-    flight_time_sec = float(max(0.0, (carry_end_t - t0) / fps))
-    est_carry_m = int(max(10, min(320, round(41.5 * (flight_time_sec ** 1.25))))) if len(detections) >= 4 else None
-    bounce_wx, bounce_wy = detections[bounce_idx][1], detections[bounce_idx][2]
+    flight_time_sec = float(max(0.0, (carry_end_t - t0) / fps)) if is_valid_track else 0.0
+    est_carry_m = int(max(10, min(320, round(41.5 * (flight_time_sec ** 1.25))))) if is_valid_track else None
+    bounce_wx, bounce_wy = (detections[bounce_idx][1], detections[bounce_idx][2]) if is_valid_track else (tee_wx, tee_wy)
 
     # Render traced H.264 MP4 via imageio-ffmpeg
     bgr_color = hex_to_bgr(tracer_color)
@@ -907,7 +1116,11 @@ def trace_video(
     det_by_t = {d[0]: d for d in detections}
     for t in range(n):
         canvas = frames[t].copy()
-        if t >= t0:
+        if not is_valid_track:
+            if t >= t0:
+                cv2.rectangle(canvas, (18, 18), (min(w - 18, 560), 58), (15, 23, 42), -1)
+                cv2.putText(canvas, failure_message or "No ball detected", (28, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (113, 113, 255), 2, cv2.LINE_AA)
+        elif t >= t0:
             upto = min(len(sample_ts), (t - t0) + 1)
             pts_f = np.array(
                 [_to_frame(inv_m, t, float(curve_wx[i]), float(curve_wy[i])) for i in range(upto)],
@@ -974,13 +1187,21 @@ def trace_video(
 
     return {
         "analysis": {
+            "status": "tracked" if is_valid_track else "no_ball_detected",
+            "failureReason": failure_reason,
+            "failureMessage": failure_message,
+            "impactSource": impact_source,
+            "audioConfidence": audio_conf,
+            "skyClippedPct": round(sky_clipped_pct, 1),
+            "rejectedTrackCount": rejected_count,
+            "candidateReports": candidate_reports,
             "impactTimeSec": float(t0 / fps),
             "endTimeSec": float(end_t / fps),
             "carryEndTimeSec": float(carry_end_t / fps),
             "totalFrames": n,
             "flightTimeSec": flight_time_sec,
             "estCarryMeters": est_carry_m,
-            "trackedCount": len(detections),
+            "trackedCount": len(detections) if is_valid_track else 0,
             "modelVersion": detector.model_version,
             "frameTimes": frame_times,
             "cumDxNorm": cum_dx_norm,
