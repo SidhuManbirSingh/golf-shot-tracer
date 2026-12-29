@@ -88,6 +88,14 @@ export interface TrajectoryCurve {
 export type TrackerState = 'IDLE' | 'ARMED' | 'TRACKING' | 'COMPLETE';
 export type DetectionMode = 'classical' | 'hybrid-ml';
 export type TracerStyle = 'both' | 'line' | 'boxes';
+export type Handedness = 'right' | 'left';
+export type ImpactSource = 'audio' | 'motion_fallback' | 'manual';
+export type FailureReason =
+  | 'sky_overexposed'
+  | 'no_audio_impact'
+  | 'low_contrast'
+  | 'filtered_backswing'
+  | 'insufficient_detections';
 
 export interface TrackerConfig {
   /** 0..100 sensitivity slider */
@@ -102,6 +110,8 @@ export interface TrackerConfig {
   tracerColor: string;
   /** Visual overlay style */
   tracerStyle: TracerStyle;
+  /** Golfer handedness for forward launch-wedge & anti-backswing gating */
+  handedness?: Handedness;
 }
 
 export interface TrackedFrameBox {
@@ -112,6 +122,12 @@ export interface TrackedFrameBox {
 }
 
 export interface ShotAnalysisResult {
+  status?: 'tracked' | 'no_ball_detected';
+  failureReason?: FailureReason | null;
+  failureMessage?: string | null;
+  impactSource?: ImpactSource;
+  skyClippedPct?: number;
+  rejectedTrackCount?: number;
   impactTimeSec: number;
   endTimeSec: number;
   flightTimeSec: number;

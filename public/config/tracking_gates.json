@@ -1,0 +1,18 @@
+{
+  "version": "1.1.0",
+  "audioBandpassHz": [1000, 5000],
+  "searchWindowSec": 0.35,
+  "dualPolarityWindowSec": 0.10,
+  "preImpactBgFrames": 8,
+  "defaultHandedness": "right",
+  "launchAngleDeg": { "min": 6, "max": 76 },
+  "minLinkedDetections": 4,
+  "maxBlobRadiusNorm": 0.06,
+  "maxHoverDisplacementNorm": 0.012,
+  "minOutwardDisplacementNorm": 0.05,
+  "skyClippedThreshold": 250,
+  "skyClippedWarnPct": 45,
+  "kalmanGateRadiusMult": 3.5,
+  "achromaticMaxSatDiff": 55,
+  "achromaticMinDelta": 14
+}
