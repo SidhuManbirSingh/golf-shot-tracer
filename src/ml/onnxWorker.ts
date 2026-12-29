@@ -249,11 +249,13 @@ self.onmessage = async (event: MessageEvent<WorkerInMsg>) => {
       return;
     }
 
+    let inputTensor: ort.Tensor | null = null;
+    let outputs: ort.InferenceSession.ReturnType | null = null;
     try {
       const t0 = performance.now();
       const prep = preprocessRoi(msg.rgba, msg.width, msg.height, msg.roi);
-      const inputTensor = new ort.Tensor('float32', prep.tensorData, [1, 3, MODEL_SIZE, MODEL_SIZE]);
-      const outputs = await session.run({ [inputName]: inputTensor });
+      inputTensor = new ort.Tensor('float32', prep.tensorData, [1, 3, MODEL_SIZE, MODEL_SIZE]);
+      outputs = await session.run({ [inputName]: inputTensor });
       const firstKey = session.outputNames[0] || Object.keys(outputs)[0];
       const detections = decodeYoloOutput(
         outputs[firstKey],
@@ -276,6 +278,13 @@ self.onmessage = async (event: MessageEvent<WorkerInMsg>) => {
         requestId: msg.requestId,
         error: err instanceof Error ? err.message : 'ONNX inference failed',
       });
+    } finally {
+      inputTensor?.dispose();
+      if (outputs) {
+        for (const tensor of Object.values(outputs)) {
+          tensor?.dispose();
+        }
+      }
     }
   }
 };

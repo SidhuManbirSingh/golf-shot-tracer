@@ -55,6 +55,7 @@ export async function traceWithLocalBackend(
   }
   form.append('tracer_color', config.tracerColor);
   form.append('tracer_style', config.tracerStyle);
+  form.append('handedness', config.handedness ?? 'right');
 
   const res = await fetch(`${LOCAL_API_BASE}/trace`, {
     method: 'POST',

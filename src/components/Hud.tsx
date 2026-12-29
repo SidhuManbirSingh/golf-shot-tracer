@@ -6,6 +6,7 @@ export type InputSourceKind = 'idle' | 'camera' | 'video';
 interface HudProps {
   sourceKind: InputSourceKind;
   onSelectCamera: () => void;
+  onTurnOffCamera: () => void;
   onUploadVideo: (file: File) => void;
   config: TrackerConfig;
   onUpdateConfig: (patch: Partial<TrackerConfig>) => void;
@@ -45,6 +46,7 @@ const STYLES: Array<{ label: string; value: TracerStyle }> = [
 export function Hud({
   sourceKind,
   onSelectCamera,
+  onTurnOffCamera,
   onUploadVideo,
   config,
   onUpdateConfig,
@@ -66,9 +68,24 @@ export function Hud({
   localEngineLabel,
   modelVersion,
 }: HudProps) {
-  const carryLabel = analysisResult?.estCarryMeters ? `~${analysisResult.estCarryMeters}m` : '—';
-  const flightLabel = analysisResult ? `${analysisResult.flightTimeSec.toFixed(2)}s` : '—';
-  const framesLabel = analysisResult ? `${analysisResult.trackedCount} pts` : '—';
+  const carryLabel =
+    analysisResult?.status === 'no_ball_detected'
+      ? 'No ball'
+      : analysisResult?.estCarryMeters
+        ? `~${analysisResult.estCarryMeters}m`
+        : '—';
+  const flightLabel =
+    analysisResult?.status === 'no_ball_detected'
+      ? '—'
+      : analysisResult
+        ? `${analysisResult.flightTimeSec.toFixed(2)}s`
+        : '—';
+  const framesLabel =
+    analysisResult?.status === 'no_ball_detected'
+      ? '0 pts'
+      : analysisResult
+        ? `${analysisResult.trackedCount} pts`
+        : '—';
 
   return (
     <>
@@ -159,9 +176,9 @@ export function Hud({
         <button
           type="button"
           className={`tool-chip ${sourceKind === 'camera' ? 'active' : ''}`}
-          onClick={onSelectCamera}
+          onClick={sourceKind === 'camera' ? onTurnOffCamera : onSelectCamera}
         >
-          {sourceKind === 'camera' ? 'Camera Active' : 'Live Camera'}
+          {sourceKind === 'camera' ? 'Turn Off Camera' : 'Live Camera'}
         </button>
 
         {sourceKind === 'video' && (
@@ -233,6 +250,22 @@ export function Hud({
               </div>
               <div>
                 <strong>Engine:</strong> {localEngineLabel ?? 'Browser ONNX (WASM)'}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <span>Golfer Handedness</span>
+              <div className="style-group">
+                {(['right', 'left'] as const).map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    className={`tool-chip ${(config.handedness ?? 'right') === h ? 'active' : ''}`}
+                    onClick={() => onUpdateConfig({ handedness: h })}
+                  >
+                    {h === 'right' ? 'Right' : 'Left'}
+                  </button>
+                ))}
               </div>
             </div>
 

@@ -33,7 +33,24 @@ const DEFAULT_CONFIG: TrackerConfig = {
   mode: 'hybrid-ml',
   tracerColor: '#ff7a00',
   tracerStyle: 'both',
+  handedness: 'right',
 };
+
+const SAVED_TEE_KEY = 'golf_shot_tracer_tee_anchor';
+
+function loadSavedTee(): ManualAnchors['impact'] {
+  try {
+    const raw = window.localStorage.getItem(SAVED_TEE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { x?: number; y?: number };
+    if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+      return { x: parsed.x, y: parsed.y };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
 
 const MAX_RECORD_MS = 15000;
 
@@ -114,6 +131,24 @@ export function App() {
     }
   };
 
+  const deactivateCamera = useCallback(() => {
+    clearRecordingTimers();
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+    setIsRecording(false);
+    setRecordingSec(0);
+    cameraRef.current?.stop();
+    cameraRef.current = null;
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      video.srcObject = null;
+    }
+    setSourceKind('idle');
+    setNotice(null);
+  }, []);
+
   const activateCamera = useCallback(async () => {
     clearRecordingTimers();
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -181,12 +216,19 @@ export function App() {
             mlClientRef.current,
             configRef.current,
             anchorsRef.current,
-            (pct, label) => setAnalysisProgress({ pct, label })
+            (pct, label) => setAnalysisProgress({ pct, label }),
+            uploadedFileRef.current
           );
         }
         analysisRef.current = res;
         setAnalysisResult(res);
         setAnalysisProgress(null);
+        if (res.status === 'no_ball_detected') {
+          setNotice(
+            res.failureMessage ??
+              'No ball detected. Try Tap Tee + Tap Landing to trace manually.'
+          );
+        }
         video.playbackRate = 1;
         setPlaybackRate(1);
         await video.play();
@@ -208,7 +250,8 @@ export function App() {
       cameraRef.current = null;
       videoFileRef.current?.dispose();
       setNotice(null);
-      anchorsRef.current = { impact: null, apex: null, landing: null };
+      const savedTee = loadSavedTee();
+      anchorsRef.current = { impact: savedTee, apex: null, landing: null };
       manualCurveRef.current = null;
       uploadedFileRef.current = file;
       backendVideoUrlRef.current = null;
@@ -633,6 +676,7 @@ export function App() {
         <Hud
           sourceKind={sourceKind}
           onSelectCamera={() => void activateCamera()}
+          onTurnOffCamera={deactivateCamera}
           onUploadVideo={(f) => void loadAndAnalyzeFile(f)}
           config={config}
           onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
@@ -655,6 +699,11 @@ export function App() {
           onClearAnchors={() => {
             anchorsRef.current = { impact: null, apex: null, landing: null };
             manualCurveRef.current = null;
+            try {
+              window.localStorage.removeItem(SAVED_TEE_KEY);
+            } catch {
+              // ignore storage errors
+            }
           }}
           notice={notice}
           onDismissNotice={() => setNotice(null)}
