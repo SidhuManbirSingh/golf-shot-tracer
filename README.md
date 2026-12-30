@@ -1,8 +1,16 @@
-# Golf Shot Tracer
+<p align="center">
+  <img src="./public/icon.svg" alt="Golf Shot Tracer Icon" width="76" height="76" />
+</p>
 
-> **Live, real-time golf ball shot-tracer** — React + TypeScript PWA hosted on GitHub Pages, running on iPhone 18 Pro via mobile Safari (mobile Safari compatible) *or* desktop browsers. 
-> 
-> **Now includes** a local GPU-accelerated Python/ONNX backend (DirectML) served over FastAPI at `http://127.0.0.1:8000`, with an optional Web ONNX Runtime worker that auto-falls back to WebGPU/WASM. 
+<h1 align="center">Golf Shot Tracer</h1>
+
+> **Live, real-time golf ball shot-tracer** — React + TypeScript PWA hosted on GitHub Pages, running on iPhone 18 Pro via mobile Safari *or* desktop browsers.
+>
+> **Includes** a local GPU-accelerated Python/ONNX backend (DirectML) served over FastAPI at `http://127.0.0.1:8000`, plus an in-browser ONNX Runtime Web Worker with automatic WebGPU → WASM fallback.
+
+<p align="center">
+  <img src="./docs/demo.gif" alt="Golf Shot Tracer Demo — Real Night Range Shot Trace" width="320" />
+</p>
 
 <br>
 
@@ -54,7 +62,7 @@ flowchart TD
     subgraph UI ["Web Frontend (React + TS + Vite)"]
         A[App.tsx — Shell]:::ui
         B[Hud.tsx — Camera / Record / Upload]:::ui
-        C[onxWorker.ts — Web Worker ONNX]:::ui
+        C[onnxWorker.ts — Web Worker ONNX]:::ui
         D[shotAnalyzer.ts — 3-frame RGB delta + audio]:::ui
         E[frameExtractor.ts — requestVideoFrameCallback / seek]:::ui
     end
@@ -154,8 +162,7 @@ golf-shot-tracer/
 │   ├─ App.tsx             (main shell, deactivateCamera, localStorage tee anchor)
 │   ├─ components/
 │   │   ├─ Hud.tsx          (Camera On/Off toggle, handedness, Settings modal)
-│   │   ├─ VideoControls.tsx
-│   │   └─ DebugOverlay.tsx
+│   │   └─ VideoControls.tsx
 │   ├─ cv/
 │   │   ├─ __tests__/tracker.test.ts   (14 Vitest tests — all passing)
 │   │   ├─ audioImpact.ts         (Web Audio 1–5 kHz RMS spike detector)
@@ -258,8 +265,6 @@ npm run preview      # serves dist/ at http://localhost:4173 (mimics GitHub Page
 
 ## Running the Local GPU Backend
 
-If the server (`task-1627`) is not already running, restart it:
-
 ```bash
 cd E:\golf-shot-tracer\backend
 .\.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000
@@ -286,7 +291,7 @@ The repo already includes `.github/workflows/deploy.yml`. On every push to `main
 4. Upload `dist/` artifact
 5. Deploy to `github-pages`
 
-**Prerequisite:** The local FastAPI server must be running (or the CI runner has its own venv). The `deploy.yml` runs on `ubuntu-latest`.
+GitHub Pages hosts the **static frontend (`dist/`)** with zero backend required. The local FastAPI server is only for optional Windows DirectML GPU acceleration during desktop testing.
 
 ---
 
@@ -394,9 +399,16 @@ vite v6.4.6 building for production...
 | `17c0333` | test(web): add anti-clubhead/backswing gate tests and update README capture & diagnostics docs |
 | `1eb9442` | chore(web): clean unused import and add yieldToPaint helper in shotAnalyzer |
 
-### Live Local Server
+### Local GPU Backend
 
-`http://127.0.0.1:8000` — currently running FastAPI + backend (`task-1627`). Verified `curl -sS http://127.0.0.1:8000/health` → `200 OK`.
+Start with `start-offline.bat` or:
+
+```bash
+cd E:\golf-shot-tracer\backend
+.\.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000
+```
+
+Verify with `curl -sS http://127.0.0.1:8000/health` → `200 OK` (`{"status":"ok","engine":"local-gpu","provider":"DmlExecutionProvider",...}`).
 
 ---
 
